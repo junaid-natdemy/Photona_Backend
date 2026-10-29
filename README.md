@@ -49,3 +49,4 @@ python manage.py test photona_api
 # Start development server
 python manage.py runserver 8000
 ```
+

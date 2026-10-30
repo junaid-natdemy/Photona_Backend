@@ -16,8 +16,8 @@ urlpatterns = [
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
     path("api/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
 
-    # Accounts API (converted from Photona accounts app)
-    path("api/accounts/", include("photona_api.accounts_urls")),
+    # Application APIs
+    path("api/auth/", include("authentication.urls")),
 ]
 
 if settings.DEBUG:

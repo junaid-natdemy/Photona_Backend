@@ -1,16 +1,10 @@
 from pathlib import Path
-import sys
 from datetime import timedelta
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Reference Photona root directory to share models and database without touching Photona codebase
-PHOTONA_ROOT = Path('/home/abdul/Photona')
-if str(PHOTONA_ROOT) not in sys.path:
-    sys.path.insert(0, str(PHOTONA_ROOT))
-
-SECRET_KEY = 'django-insecure-frv_cdk=gn#03x(&9)5_trey@r0k+5*cj+!p18o=zmuvm#'
+SECRET_KEY = 'django-insecure-photona-api-key-2026-production-ready-secure-jwt'
 
 DEBUG = True
 
@@ -29,16 +23,17 @@ INSTALLED_APPS = [
     'corsheaders',
     'rest_framework',
     'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',
     'drf_spectacular',
 
-    # Core Photona domain apps from Photona root
-    'accounts',
-    'tenants',
-    'events',
+    # Photona API modular apps
+    'authentication',
 ]
 
+AUTH_USER_MODEL = 'authentication.User'
+
 MIDDLEWARE = [
-    'corsheaders.middleware.CorsMiddleware',  # Must be at the top for CORS handling
+    'corsheaders.middleware.CorsMiddleware',  # Top-level for CORS preflight handling
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -67,63 +62,82 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'photona_api.wsgi.application'
 
-# Shared Database with Photona
+# Database
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': PHOTONA_ROOT / 'db.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
     }
 }
 
-# Custom User Model from accounts app
-AUTH_USER_MODEL = 'accounts.User'
-
+# Password validation
 AUTH_PASSWORD_VALIDATORS = [
-    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+    {
+        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        'OPTIONS': {'min_length': 8},
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
+    },
 ]
 
+# Internationalization
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
 
-STATIC_URL = 'static/'
+# Static files (CSS, JavaScript, Images)
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+# Media files (User uploaded photos & thumbnails)
 MEDIA_URL = '/media/'
-MEDIA_ROOT = PHOTONA_ROOT / 'media'
+MEDIA_ROOT = BASE_DIR / 'media'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-# CORS Settings (Allow React dev servers)
+# =====================================================
+# CORS Headers Configuration (Allows React, Next.js, Mobile)
+# =====================================================
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 
-# Django REST Framework Settings
+# =====================================================
+# Django REST Framework Configuration
+# =====================================================
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
-    'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.AllowAny',
-    ),
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'PAGE_SIZE': 20,
 }
 
-# SimpleJWT Settings
+# =====================================================
+# SimpleJWT Configuration
+# =====================================================
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(days=1),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
-    'ROTATE_REFRESH_TOKENS': True,
-    'BLACKLIST_AFTER_ROTATION': False,
+    'ROTATE_REFRESH_TOKENS': False,
+    'BLACKLIST_AFTER_ROTATION': True,
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
 
-# Swagger / OpenAPI (drf-spectacular) Settings
+# =====================================================
+# drf-spectacular (OpenAPI 3.0 & Swagger UI)
+# =====================================================
 SPECTACULAR_SETTINGS = {
     'TITLE': 'Photona REST API',
-    'DESCRIPTION': 'Official API for Photona Event Gallery & AI Face Recognition (React Client)',
+    'DESCRIPTION': 'Official REST API Specification for Photona Luxe Studio & Event Gallery',
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
     'COMPONENT_SPLIT_REQUEST': True,

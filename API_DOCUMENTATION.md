@@ -772,3 +772,4 @@ Notifies backend that upload batch is complete. Triggers Celery background face 
 | **Guests** | `POST` | `/api/public/events/<token>/selfie-search/` | Public | AI selfie face search |
 | **Guests** | `GET` | `/api/public/events/<token>/download-zip/` | Public | Guest event ZIP download |
 | **Guests** | `GET` | `/api/public/events/<token>/download/<pid>/` | Public | Single high-res download |
+

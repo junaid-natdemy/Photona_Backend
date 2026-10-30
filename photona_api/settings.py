@@ -28,6 +28,7 @@ INSTALLED_APPS = [
 
     # Photona API modular apps
     'authentication',
+    'events',
 ]
 
 AUTH_USER_MODEL = 'authentication.User'

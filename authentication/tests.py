@@ -132,3 +132,4 @@ class AuthenticationAPITests(TestCase):
         res = self.client.post("/api/auth/token/refresh/", refresh_payload, format="json")
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertIn("access", res.data)
+

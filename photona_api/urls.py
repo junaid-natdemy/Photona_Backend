@@ -18,6 +18,7 @@ urlpatterns = [
 
     # Application APIs
     path("api/auth/", include("authentication.urls")),
+    path("api/events/", include("events.urls")),
 ]
 
 if settings.DEBUG:

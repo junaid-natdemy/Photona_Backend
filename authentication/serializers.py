@@ -149,3 +149,4 @@ class PasswordChangeSerializer(serializers.Serializer):
 
 class LogoutSerializer(serializers.Serializer):
     refresh = serializers.CharField(required=False, help_text="Optional refresh token to blacklist.")
+

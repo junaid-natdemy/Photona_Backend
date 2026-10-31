@@ -34,3 +34,4 @@ urlpatterns = [
     path("<int:pk>/download-zip/", DownloadPhotosZipAPIView.as_view(), name="download_zip"),
     path("<int:pk>/ai-status/", AIStatusAPIView.as_view(), name="ai_status"),
 ]
+

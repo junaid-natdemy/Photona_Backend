@@ -160,3 +160,4 @@ class ChunkUploadSerializer(serializers.Serializer):
 
 class CompleteUploadSerializer(serializers.Serializer):
     upload_id = serializers.UUIDField(help_text="Upload session UUID to finalize")
+

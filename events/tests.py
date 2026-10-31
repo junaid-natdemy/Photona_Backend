@@ -163,3 +163,4 @@ class EventsAPITests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res["Content-Type"], "application/zip")
         self.assertIn("attachment", res["Content-Disposition"])
+

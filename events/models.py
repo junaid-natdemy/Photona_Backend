@@ -202,3 +202,4 @@ class PhotoUploadChunk(models.Model):
     class Meta:
         ordering = ["chunk_index"]
         unique_together = ("session", "chunk_index")
+

@@ -19,6 +19,7 @@ urlpatterns = [
     # Application APIs
     path("api/auth/", include("authentication.urls")),
     path("api/events/", include("events.urls")),
+    path("api/dashboard/", include("dashboard.urls")),
 ]
 
 if settings.DEBUG:

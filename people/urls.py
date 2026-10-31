@@ -17,3 +17,4 @@ urlpatterns = [
     path("<int:event_id>/people/<int:person_id>/download/", DownloadPersonPhotosZipAPIView.as_view(), name="download_person_photos"),
     path("<int:event_id>/people/recluster/", ReclusterEventPeopleAPIView.as_view(), name="recluster_people"),
 ]
+

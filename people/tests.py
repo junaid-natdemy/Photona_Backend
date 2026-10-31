@@ -116,3 +116,4 @@ class PeopleAPITests(TestCase):
         # Check AI status updated
         self.event.refresh_from_db()
         self.assertEqual(self.event.ai_status, "processing")
+

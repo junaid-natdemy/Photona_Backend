@@ -48,3 +48,4 @@ class PersonPhotosResponseSerializer(serializers.Serializer):
 class ReclusterResponseSerializer(serializers.Serializer):
     message = serializers.CharField()
     event_id = serializers.IntegerField()
+

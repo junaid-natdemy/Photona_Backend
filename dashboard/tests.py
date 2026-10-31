@@ -113,3 +113,4 @@ class DashboardAPITests(TestCase):
         self.assertIn("name", res.data)
         self.assertIn("email", res.data)
         self.assertIn("message", res.data)
+

@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     'authentication',
     'events',
     'dashboard',
+    'people',
 ]
 
 AUTH_USER_MODEL = 'authentication.User'

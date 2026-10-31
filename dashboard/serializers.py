@@ -57,3 +57,4 @@ class ContactInquirySerializer(serializers.ModelSerializer):
 class ContactInquiryResponseSerializer(serializers.Serializer):
     status = serializers.CharField()
     message = serializers.CharField()
+

@@ -15,3 +15,4 @@ urlpatterns = [
     path("plans/", PlansAndUsageAPIView.as_view(), name="plans_and_usage"),
     path("contact/", ContactInquiryAPIView.as_view(), name="contact_inquiry"),
 ]
+

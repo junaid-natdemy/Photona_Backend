@@ -18,3 +18,4 @@ class ContactInquiry(models.Model):
 
     def __str__(self):
         return f"Inquiry from {self.name} ({self.email})"
+

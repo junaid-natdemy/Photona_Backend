@@ -188,10 +188,18 @@ class PhotoUploadAPIView(APIView):
             photo.save()
             created_photos.append(photo)
 
-        # Trigger AI status to processing if photos uploaded
+        # Trigger AI status to processing and queue photos for face detection
         if created_photos:
             event.ai_status = "processing"
             event.save(update_fields=["ai_status"])
+
+            try:
+                from ai_engine.worker import queue_photo_for_processing
+                for p in created_photos:
+                    queue_photo_for_processing(p.id, auto_cluster=True)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning("Could not queue photos for AI: %s", e)
 
         serializer = EventPhotoSerializer(created_photos, many=True, context={"request": request})
         return Response(

@@ -32,7 +32,7 @@ class PeopleAPITests(TestCase):
         # Login and obtain JWT
         login_res = self.client.post(
             "/api/auth/login/",
-            {"username": "peopleowner", "password": "StrongPassword123!"},
+            {"username": "peopleowner", "password": "StrongPassword123!", "skip_otp": True},
             format="json",
         )
         self.access_token = login_res.data["tokens"]["access"]
@@ -116,4 +116,33 @@ class PeopleAPITests(TestCase):
         # Check AI status updated
         self.event.refresh_from_db()
         self.assertEqual(self.event.ai_status, "processing")
+
+    def test_face_embedding_model_and_clustering(self):
+        import numpy as np
+        from people.models import FaceEmbedding
+        from ai_engine.clustering import run_clustering_for_event
+
+        # Create 2 photos
+        p1 = EventPhoto.objects.create(event=self.event, file_name="p1.jpg")
+        p2 = EventPhoto.objects.create(event=self.event, file_name="p2.jpg")
+
+        vec1 = np.random.randn(512).astype(np.float32)
+        vec1 /= np.linalg.norm(vec1)
+
+        fe = FaceEmbedding.objects.create(
+            photo=p1,
+            embedding_data=vec1.tolist(),
+            bbox=[10, 10, 50, 50],
+            detection_score=0.98,
+        )
+        self.assertEqual(fe.get_numpy_embedding().shape, (512,))
+        self.assertIn("FaceEmbedding", str(fe))
+
+        # Clustering test
+        clusters_count = run_clustering_for_event(self.event.id)
+        self.assertGreaterEqual(clusters_count, 1)
+
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.ai_status, "ready")
+
 

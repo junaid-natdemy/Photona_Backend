@@ -15,22 +15,27 @@ class TenantSerializer(serializers.ModelSerializer):
 
 class UserSerializer(serializers.ModelSerializer):
     tenant = TenantSerializer(read_only=True)
+    businessName = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "username", "email", "first_name", "last_name", "phone", "role", "tenant"]
+        fields = ["id", "username", "email", "first_name", "last_name", "phone", "role", "tenant", "businessName"]
+
+    def get_businessName(self, obj):
+        return obj.tenant.name if obj.tenant else ""
 
 
 class UserProfileUpdateSerializer(serializers.ModelSerializer):
     tenant_name = serializers.CharField(max_length=150, required=False, write_only=True)
+    businessName = serializers.CharField(max_length=150, required=False, write_only=True)
     tenant_phone = serializers.CharField(max_length=20, required=False, write_only=True)
 
     class Meta:
         model = User
-        fields = ["email", "first_name", "last_name", "phone", "tenant_name", "tenant_phone"]
+        fields = ["email", "first_name", "last_name", "phone", "tenant_name", "businessName", "tenant_phone"]
 
     def update(self, instance, validated_data):
-        tenant_name = validated_data.pop("tenant_name", None)
+        tenant_name = validated_data.pop("businessName", None) or validated_data.pop("tenant_name", None)
         tenant_phone = validated_data.pop("tenant_phone", None)
 
         for attr, value in validated_data.items():
@@ -51,8 +56,10 @@ class RegisterSerializer(serializers.Serializer):
     username = serializers.CharField(max_length=150)
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True)
-    password_confirm = serializers.CharField(write_only=True)
-    tenant_name = serializers.CharField(max_length=150)
+    password_confirm = serializers.CharField(write_only=True, required=False)
+    confirmPassword = serializers.CharField(write_only=True, required=False)
+    tenant_name = serializers.CharField(max_length=150, required=False)
+    businessName = serializers.CharField(max_length=150, required=False)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
 
     def validate_username(self, value):
@@ -69,10 +76,18 @@ class RegisterSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         password = attrs.get("password")
-        password_confirm = attrs.get("password_confirm")
+        password_confirm = attrs.get("password_confirm") or attrs.get("confirmPassword")
+        tenant_name = attrs.get("tenant_name") or attrs.get("businessName")
+
+        if not tenant_name:
+            raise serializers.ValidationError({"businessName": "Studio or business name is required."})
+        attrs["tenant_name"] = tenant_name
+
+        if not password_confirm:
+            raise serializers.ValidationError({"confirmPassword": "Please confirm your password."})
 
         if password != password_confirm:
-            raise serializers.ValidationError({"password_confirm": "Passwords do not match."})
+            raise serializers.ValidationError({"confirmPassword": "Passwords do not match."})
 
         try:
             validate_password(password)
@@ -100,25 +115,55 @@ class RegisterSerializer(serializers.Serializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    username = serializers.CharField()
+    email = serializers.EmailField(required=False)
+    username = serializers.CharField(required=False)
+    identifier = serializers.CharField(required=False)
     password = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
-        username = attrs.get("username", "").strip()
+        raw_identity = (attrs.get("email") or attrs.get("identifier") or attrs.get("username") or "").strip()
         password = attrs.get("password", "")
 
-        if not username or not password:
-            raise serializers.ValidationError("Please provide both username and password.")
+        if not raw_identity or not password:
+            raise serializers.ValidationError("Please provide both email and password.")
 
-        user = authenticate(username=username, password=password)
+        login_username = raw_identity
+        # If user entered an email address, lookup their username
+        if "@" in raw_identity:
+            try:
+                user_match = User.objects.get(email__iexact=raw_identity)
+                login_username = user_match.username
+            except (User.DoesNotExist, User.MultipleObjectsReturned):
+                pass
+
+        user = authenticate(username=login_username, password=password)
+
+        # Fallback: if username lookup failed, try finding user by email
+        if not user and "@" not in raw_identity:
+            try:
+                user_match = User.objects.get(email__iexact=raw_identity)
+                user = authenticate(username=user_match.username, password=password)
+            except (User.DoesNotExist, User.MultipleObjectsReturned):
+                pass
+
         if not user:
-            raise serializers.ValidationError("Invalid username or password.")
+            raise serializers.ValidationError("Invalid email or password.")
 
         if not user.is_active:
             raise serializers.ValidationError("This account has been deactivated.")
 
         attrs["user"] = user
         return attrs
+
+
+class VerifyOTPSerializer(serializers.Serializer):
+    temp_token = serializers.CharField(help_text="Temporary session token received from register/login")
+    otp = serializers.CharField(min_length=6, max_length=6, help_text="6-digit verification code")
+
+
+class ResendOTPSerializer(serializers.Serializer):
+    temp_token = serializers.CharField(help_text="Temporary session token")
+
 
 
 class PasswordChangeSerializer(serializers.Serializer):

@@ -62,3 +62,43 @@ class EventPerson(models.Model):
     @property
     def total_photos_count(self):
         return self.photos.count()
+
+
+class FaceEmbedding(models.Model):
+    """
+    Stores 512-dimensional face embedding vector extracted from an EventPhoto.
+    Used for FAISS similarity search and face clustering into EventPerson groups.
+    """
+    photo = models.ForeignKey(
+        EventPhoto,
+        on_delete=models.CASCADE,
+        related_name="embeddings",
+    )
+    person = models.ForeignKey(
+        EventPerson,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="embeddings",
+    )
+    embedding_data = models.JSONField(
+        help_text="512-dimensional face embedding vector (list of floats)",
+    )
+    bbox = models.JSONField(
+        null=True,
+        blank=True,
+        help_text="[x1, y1, x2, y2] bounding box coordinates in original photo",
+    )
+    detection_score = models.FloatField(default=0.0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"FaceEmbedding for Photo #{self.photo_id} (Person: {self.person_id or 'None'})"
+
+    def get_numpy_embedding(self):
+        import numpy as np
+        return np.array(self.embedding_data, dtype=np.float32)
+

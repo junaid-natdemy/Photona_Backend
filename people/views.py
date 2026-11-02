@@ -143,6 +143,13 @@ class ReclusterEventPeopleAPIView(APIView):
         event.ai_status = "processing"
         event.save(update_fields=["ai_status"])
 
+        try:
+            from ai_engine.worker import queue_event_reclustering
+            queue_event_reclustering(event.id)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning("Could not queue reclustering: %s", e)
+
         return Response(
             {
                 "message": "Face re-clustering queued successfully. Process running in background.",

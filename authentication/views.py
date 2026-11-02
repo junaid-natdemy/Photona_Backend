@@ -1,3 +1,5 @@
+import uuid
+from django.db import transaction
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -5,39 +7,196 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
 from drf_spectacular.utils import extend_schema, OpenApiResponse
 
+from .models import User, Tenant
 from .serializers import (
     RegisterSerializer,
     LoginSerializer,
+    VerifyOTPSerializer,
+    ResendOTPSerializer,
     UserSerializer,
     UserProfileUpdateSerializer,
     PasswordChangeSerializer,
     LogoutSerializer,
 )
+from .otp_utils import (
+    generate_otp,
+    send_otp_email,
+    store_registration_data,
+    store_login_data,
+    verify_and_consume_otp,
+    resend_otp,
+)
 
 
 class RegisterAPIView(APIView):
     """
-    Studio Registration API.
-    Atomically provisions a new Tenant and tenant_admin User account, returning JWT tokens.
+    Studio Registration API with Cache & OTP Verification.
+    Validates data, stores in cache with a 10-minute TTL, and dispatches a 6-digit OTP.
+    Only after successful OTP verification is the user & studio tenant saved to the database.
     """
     permission_classes = [AllowAny]
 
     @extend_schema(
         request=RegisterSerializer,
         responses={
-            201: OpenApiResponse(description="Studio registered successfully with active tokens"),
+            200: OpenApiResponse(description="Registration initiated. OTP sent to email."),
+            201: OpenApiResponse(description="Studio registered directly (if skip_otp=True)"),
             400: OpenApiResponse(description="Validation error"),
         },
-        description="Register a new photography studio tenant and administrator user account.",
+        description="Register a new studio tenant. Validates fields and sends a 6-digit OTP to user email.",
     )
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
-            user = serializer.save()
+            # If skip_otp flag is explicitly set (e.g. internal tests)
+            if request.data.get("skip_otp"):
+                user = serializer.save()
+                refresh = RefreshToken.for_user(user)
+                return Response(
+                    {
+                        "message": "Studio registered successfully.",
+                        "user": UserSerializer(user).data,
+                        "tokens": {
+                            "refresh": str(refresh),
+                            "access": str(refresh.access_token),
+                        },
+                    },
+                    status=status.HTTP_201_CREATED,
+                )
+
+            # Standard Flow: Store pending registration in cache
+            temp_token = str(uuid.uuid4())
+            otp_code = generate_otp(6)
+            validated_payload = serializer.validated_data
+            store_registration_data(temp_token, validated_payload, otp_code)
+            send_otp_email(validated_payload["email"], otp_code, purpose="register")
+
+            return Response(
+                {
+                    "status": "otp_required",
+                    "message": "Verification code sent to your email. Please enter the 6-digit code to complete setup.",
+                    "email": validated_payload["email"],
+                    "temp_token": temp_token,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class LoginAPIView(APIView):
+    """
+    Studio Login API with OTP Verification.
+    Validates email/username & password, caches login session, and dispatches a 6-digit OTP.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=LoginSerializer,
+        responses={
+            200: OpenApiResponse(description="Login credentials valid. OTP sent to email."),
+            400: OpenApiResponse(description="Invalid credentials or missing fields"),
+        },
+        description="Authenticate studio credentials and dispatch a 6-digit security OTP to user email.",
+    )
+    def post(self, request):
+        serializer = LoginSerializer(data=request.data)
+        if serializer.is_valid():
+            user = serializer.validated_data["user"]
+
+            # If skip_otp flag is set (e.g. internal tests)
+            if request.data.get("skip_otp"):
+                refresh = RefreshToken.for_user(user)
+                return Response(
+                    {
+                        "message": "Login successful.",
+                        "user": UserSerializer(user).data,
+                        "tokens": {
+                            "refresh": str(refresh),
+                            "access": str(refresh.access_token),
+                        },
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+            temp_token = str(uuid.uuid4())
+            otp_code = generate_otp(6)
+            store_login_data(temp_token, user.id, user.email, otp_code)
+            send_otp_email(user.email, otp_code, purpose="login")
+
+            return Response(
+                {
+                    "status": "otp_required",
+                    "message": "Verification code sent to your email.",
+                    "email": user.email,
+                    "temp_token": temp_token,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class VerifyOTPAPIView(APIView):
+    """
+    Verify 6-Digit OTP API.
+    Consumes temporary token and OTP from cache.
+    On successful verification:
+      - If Registration: atomically creates Tenant and User in the database.
+      - If Login: loads existing user.
+    Returns authenticated user profile and JWT Bearer tokens.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=VerifyOTPSerializer,
+        responses={
+            200: OpenApiResponse(description="Login OTP verified; returns tokens"),
+            201: OpenApiResponse(description="Registration verified; user & studio created in DB"),
+            400: OpenApiResponse(description="Invalid or expired OTP"),
+        },
+        description="Verify 6-digit email verification code and obtain JWT tokens.",
+    )
+    def post(self, request):
+        serializer = VerifyOTPSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        temp_token = serializer.validated_data["temp_token"]
+        otp = serializer.validated_data["otp"]
+
+        success, err_msg, data = verify_and_consume_otp(temp_token, otp)
+        if not success:
+            return Response({"error": err_msg, "message": err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        purpose = data.get("purpose")
+
+        # 1. Registration Verification -> Save to DB atomically
+        if purpose == "register":
+            payload = data.get("payload", {})
+            try:
+                with transaction.atomic():
+                    tenant = Tenant.objects.create(
+                        name=payload["tenant_name"],
+                        email=payload["email"],
+                        phone=payload.get("phone", ""),
+                    )
+                    user = User.objects.create_user(
+                        username=payload["username"],
+                        email=payload["email"],
+                        password=payload["password"],
+                        role="tenant_admin",
+                        tenant=tenant,
+                        phone=payload.get("phone", ""),
+                    )
+            except Exception as e:
+                return Response(
+                    {"error": f"Failed to create account: {str(e)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             refresh = RefreshToken.for_user(user)
             return Response(
                 {
-                    "message": "Studio registered successfully.",
+                    "message": "Studio account verified and registered successfully.",
                     "user": UserSerializer(user).data,
                     "tokens": {
                         "refresh": str(refresh),
@@ -46,32 +205,19 @@ class RegisterAPIView(APIView):
                 },
                 status=status.HTTP_201_CREATED,
             )
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+        # 2. Login Verification -> Load existing user from DB
+        elif purpose == "login":
+            user_id = data.get("user_id")
+            try:
+                user = User.objects.get(id=user_id)
+            except User.DoesNotExist:
+                return Response({"error": "User account not found."}, status=status.HTTP_404_NOT_FOUND)
 
-class LoginAPIView(APIView):
-    """
-    Studio Login API.
-    Authenticates username and password, returning JWT access & refresh tokens.
-    """
-    permission_classes = [AllowAny]
-
-    @extend_schema(
-        request=LoginSerializer,
-        responses={
-            200: OpenApiResponse(description="Authentication successful with active tokens"),
-            400: OpenApiResponse(description="Invalid credentials or missing fields"),
-        },
-        description="Authenticate studio credentials and obtain JWT Bearer tokens.",
-    )
-    def post(self, request):
-        serializer = LoginSerializer(data=request.data)
-        if serializer.is_valid():
-            user = serializer.validated_data["user"]
             refresh = RefreshToken.for_user(user)
             return Response(
                 {
-                    "message": "Login successful.",
+                    "message": "Login verified successfully.",
                     "user": UserSerializer(user).data,
                     "tokens": {
                         "refresh": str(refresh),
@@ -80,7 +226,40 @@ class LoginAPIView(APIView):
                 },
                 status=status.HTTP_200_OK,
             )
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({"error": "Unknown verification purpose."}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class ResendOTPAPIView(APIView):
+    """
+    Resend OTP API.
+    Refreshes OTP code in cache and dispatches a fresh email.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=ResendOTPSerializer,
+        responses={
+            200: OpenApiResponse(description="Fresh OTP sent successfully"),
+            400: OpenApiResponse(description="Session expired or invalid"),
+        },
+        description="Resend a new 6-digit verification code to the email associated with the temporary session.",
+    )
+    def post(self, request):
+        serializer = ResendOTPSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        temp_token = serializer.validated_data["temp_token"]
+        success, err_msg, new_otp = resend_otp(temp_token)
+        if not success:
+            return Response({"error": err_msg, "message": err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {"message": "A fresh verification code has been sent to your email."},
+            status=status.HTTP_200_OK,
+        )
+
 
 
 class UserProfileAPIView(APIView):

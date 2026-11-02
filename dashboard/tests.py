@@ -32,7 +32,7 @@ class DashboardAPITests(TestCase):
         # Login and obtain JWT
         login_res = self.client.post(
             "/api/auth/login/",
-            {"username": "apexowner", "password": "StrongPassword123!"},
+            {"username": "apexowner", "password": "StrongPassword123!", "skip_otp": True},
             format="json",
         )
         self.access_token = login_res.data["tokens"]["access"]

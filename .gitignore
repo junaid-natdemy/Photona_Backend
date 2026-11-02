@@ -11,4 +11,5 @@ media/
 staticfiles/
 .vscode/
 .idea/
+.cache/
 

@@ -17,6 +17,8 @@ from .serializers import (
     UserProfileUpdateSerializer,
     PasswordChangeSerializer,
     LogoutSerializer,
+    SocialAuthSerializer,
+    CompleteOnboardingSerializer,
 )
 from .otp_utils import (
     generate_otp,
@@ -25,7 +27,11 @@ from .otp_utils import (
     store_login_data,
     verify_and_consume_otp,
     resend_otp,
+    store_social_onboarding_data,
+    get_social_onboarding_data,
+    delete_social_onboarding_data,
 )
+from .social_utils import verify_google_token, verify_apple_token
 
 
 class RegisterAPIView(APIView):
@@ -34,6 +40,7 @@ class RegisterAPIView(APIView):
     Validates data, stores in cache with a 10-minute TTL, and dispatches a 6-digit OTP.
     Only after successful OTP verification is the user & studio tenant saved to the database.
     """
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -88,6 +95,7 @@ class LoginAPIView(APIView):
     Studio Login API with OTP Verification.
     Validates email/username & password, caches login session, and dispatches a 6-digit OTP.
     """
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -144,6 +152,7 @@ class VerifyOTPAPIView(APIView):
       - If Login: loads existing user.
     Returns authenticated user profile and JWT Bearer tokens.
     """
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -235,6 +244,7 @@ class ResendOTPAPIView(APIView):
     Resend OTP API.
     Refreshes OTP code in cache and dispatches a fresh email.
     """
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -356,4 +366,180 @@ class LogoutAPIView(APIView):
             {"message": "Logged out successfully."},
             status=status.HTTP_200_OK,
         )
+
+
+def _handle_social_login(request, verifier_fn):
+    """
+    Shared handler for Google & Apple social authentication.
+    Existing users receive JWT tokens immediately; new users get a cached tempToken for onboarding.
+    """
+    serializer = SocialAuthSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        social_profile = verifier_fn(serializer.validated_data["token"])
+    except ValueError as exc:
+        return Response({"error": str(exc), "message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    email = social_profile["email"]
+    user = User.objects.filter(email__iexact=email).select_related("tenant").first()
+
+    if user:
+        if not user.is_active:
+            return Response(
+                {"error": "This account has been deactivated.", "message": "This account has been deactivated."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        refresh = RefreshToken.for_user(user)
+        return Response(
+            {
+                "isVerifiedAndOnboarded": True,
+                "message": "Login successful.",
+                "user": UserSerializer(user).data,
+                "tokens": {
+                    "refresh": str(refresh),
+                    "access": str(refresh.access_token),
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    temp_token = str(uuid.uuid4())
+    store_social_onboarding_data(temp_token, social_profile)
+    return Response(
+        {
+            "isVerifiedAndOnboarded": False,
+            "tempToken": temp_token,
+            "email": email,
+            "message": "Please complete your studio profile to continue.",
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+class GoogleAuthAPIView(APIView):
+    """
+    Google OAuth Login / Sign-up API.
+    Verifies Google access_token or id_token. Existing users log in immediately; new users enter onboarding.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=SocialAuthSerializer,
+        responses={
+            200: OpenApiResponse(description="Google token verified (returns JWTs or tempToken for onboarding)"),
+            400: OpenApiResponse(description="Invalid or unverified Google token"),
+        },
+        description="Authenticate with Google OAuth token.",
+    )
+    def post(self, request):
+        return _handle_social_login(request, verify_google_token)
+
+
+class AppleAuthAPIView(APIView):
+    """
+    Apple Sign-In Login / Sign-up API.
+    Verifies Apple id_token against Apple JWKS. Existing users log in immediately; new users enter onboarding.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=SocialAuthSerializer,
+        responses={
+            200: OpenApiResponse(description="Apple token verified (returns JWTs or tempToken for onboarding)"),
+            400: OpenApiResponse(description="Invalid or expired Apple ID token"),
+        },
+        description="Authenticate with Apple Sign-In ID token.",
+    )
+    def post(self, request):
+        return _handle_social_login(request, verify_apple_token)
+
+
+class CompleteOnboardingAPIView(APIView):
+    """
+    Complete Social Auth Onboarding API.
+    Reads cached verified social profile via Bearer tempToken, creates Tenant + User, and issues JWT tokens.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=CompleteOnboardingSerializer,
+        responses={
+            201: OpenApiResponse(description="Studio profile created and authenticated"),
+            400: OpenApiResponse(description="Invalid or expired onboarding session, or validation error"),
+        },
+        description="Complete profile setup (username & studio name) after Google/Apple sign-in.",
+    )
+    def post(self, request):
+        auth_header = request.headers.get("Authorization", "")
+        temp_token = ""
+        if auth_header.startswith("Bearer "):
+            temp_token = auth_header.split(" ", 1)[1].strip()
+        if not temp_token:
+            temp_token = (request.data.get("temp_token") or request.data.get("tempToken") or "").strip()
+
+        if not temp_token:
+            return Response(
+                {"error": "Missing onboarding session token.", "message": "Missing onboarding session token."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cached_profile = get_social_onboarding_data(temp_token)
+        if not cached_profile:
+            return Response(
+                {
+                    "error": "Onboarding session expired or invalid. Please sign in again.",
+                    "message": "Onboarding session expired or invalid. Please sign in again.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = CompleteOnboardingSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        email = cached_profile["email"]
+        if User.objects.filter(email__iexact=email).exists() or Tenant.objects.filter(email__iexact=email).exists():
+            delete_social_onboarding_data(temp_token)
+            return Response(
+                {"error": "This email is already registered.", "message": "This email is already registered."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            tenant = Tenant.objects.create(
+                name=serializer.validated_data["tenant_name"],
+                email=email,
+                phone=serializer.validated_data.get("phone", ""),
+            )
+            user = User(
+                username=serializer.validated_data["username"],
+                email=email,
+                first_name=cached_profile.get("first_name", ""),
+                last_name=cached_profile.get("last_name", ""),
+                role="tenant_admin",
+                tenant=tenant,
+                phone=serializer.validated_data.get("phone", ""),
+            )
+            user.set_unusable_password()
+            user.save()
+
+        delete_social_onboarding_data(temp_token)
+        refresh = RefreshToken.for_user(user)
+        return Response(
+            {
+                "message": "Studio account created successfully.",
+                "user": UserSerializer(user).data,
+                "tokens": {
+                    "refresh": str(refresh),
+                    "access": str(refresh.access_token),
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
 

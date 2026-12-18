@@ -2,6 +2,8 @@ from django.urls import path
 
 from .views import (
     EventShareLinkListCreateAPIView,
+    EventShareLinkDetailAPIView,
+    EventLeadsListAPIView,
     PublicEventPortalAPIView,
     PublicSelfieSearchAPIView,
     PublicDownloadPhotosZipAPIView,
@@ -11,8 +13,10 @@ from .views import (
 app_name = "guests"
 
 urlpatterns = [
-    # Studio link management
+    # Studio link & lead management
     path("events/<int:event_id>/links/", EventShareLinkListCreateAPIView.as_view(), name="event_links_list_create"),
+    path("events/<int:event_id>/links/<int:link_id>/", EventShareLinkDetailAPIView.as_view(), name="event_link_detail"),
+    path("events/<int:event_id>/leads/", EventLeadsListAPIView.as_view(), name="event_leads_list"),
 
     # Public guest portal
     path("public/events/<uuid:token>/", PublicEventPortalAPIView.as_view(), name="public_event_portal"),

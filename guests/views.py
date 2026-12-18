@@ -11,14 +11,17 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from drf_spectacular.utils import extend_schema, OpenApiResponse, OpenApiParameter
 
 from events.models import Event, EventPhoto
+from events.image_utils import apply_watermark_bytes
 from events.serializers import EventPhotoSerializer
-from .models import EventShareLink
+from .models import EventShareLink, GuestLead
 from .serializers import (
     EventShareLinkSerializer,
     CreateShareLinkSerializer,
     PublicEventPortalResponseSerializer,
     SelfieSearchResponseSerializer,
+    GuestLeadSerializer,
 )
+from .whatsapp import send_whatsapp_template_message
 
 
 # =====================================================
@@ -56,6 +59,44 @@ class EventShareLinkListCreateAPIView(APIView):
                 status=status.HTTP_201_CREATED,
             )
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class EventShareLinkDetailAPIView(APIView):
+    """
+    Studio Management: Update or revoke/delete an EventShareLink.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, event_id, link_id):
+        event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
+        link = get_object_or_404(EventShareLink, id=link_id, event=event)
+        serializer = CreateShareLinkSerializer(link, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(
+                EventShareLinkSerializer(link, context={"request": request}).data,
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request, event_id, link_id):
+        event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
+        link = get_object_or_404(EventShareLink, id=link_id, event=event)
+        link.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class EventLeadsListAPIView(APIView):
+    """
+    Studio Management: List all guest leads captured via selfie search for an event.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, event_id):
+        event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
+        leads = event.leads.all().order_by("-created_at")
+        serializer = GuestLeadSerializer(leads, many=True, context={"request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 # =====================================================
@@ -101,25 +142,52 @@ class PublicEventPortalAPIView(APIView):
             cover_url = request.build_absolute_uri(cover_url)
 
         event_info = {
+            "id": event.id,
             "name": event.name,
             "description": event.description,
             "event_date": event.event_date,
+            "location": event.location,
             "cover_url": cover_url,
             "studio_name": event.tenant.name,
             "total_photos": event.photos.count(),
+            "watermark_enabled": event.watermark_enabled,
+            "watermark_config": event.get_watermark_config(),
         }
 
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = max(1, min(100, int(request.query_params.get("page_size", 40))))
+        except (TypeError, ValueError):
+            page_size = 40
+
         photos_data = []
+        total_count = event.photos.count()
+        has_next = False
         if link.is_all_photos_accessible:
-            photos_qs = event.photos.all().order_by("-uploaded_at")
+            start = (page - 1) * page_size
+            end = start + page_size
+            photos_qs = event.photos.all().order_by("-uploaded_at", "-id")[start:end]
             photos_data = EventPhotoSerializer(photos_qs, many=True, context={"request": request}).data
+            has_next = end < total_count
 
         return Response(
             {
                 "event": event_info,
+                "label": link.label,
                 "is_all_photos_accessible": link.is_all_photos_accessible,
+                "allow_upload": link.allow_upload,
+                "allow_back_camera": link.allow_back_camera,
                 "requires_pin": link.has_pin,
                 "photos": photos_data,
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total_count,
+                    "has_next": has_next,
+                },
             },
             status=status.HTTP_200_OK,
         )
@@ -169,6 +237,28 @@ class PublicSelfieSearchAPIView(APIView):
         matched_photos = []
         is_testing = "test" in sys.argv
 
+        guest_name = (request.data.get("guest_name") or "").strip()
+        guest_phone = (request.data.get("guest_phone") or "").strip()
+        guest_email = (request.data.get("guest_email") or "").strip() or None
+        raw_age = (request.data.get("guest_age") or "").strip()
+        guest_age = int(raw_age) if raw_age.isdigit() else None
+
+        created_lead = None
+        if guest_name and guest_phone:
+            created_lead = GuestLead.objects.create(
+                event=event,
+                share_link=link,
+                name=guest_name,
+                age=guest_age,
+                phone=guest_phone,
+                email=guest_email,
+                selfie=selfie_file,
+            )
+            try:
+                selfie_file.seek(0)
+            except Exception:
+                pass
+
         try:
             from ai_engine.search import search_event_photos_by_selfie
             matches = search_event_photos_by_selfie(
@@ -217,11 +307,30 @@ class PublicSelfieSearchAPIView(APIView):
             else:
                 return Response({"error": f"Face search failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+        whatsapp_simulated = None
+        if created_lead is not None:
+            created_lead.matched_count = len(matched_photos)
+            portal_url = (
+                request.data.get("portal_url")
+                or request.build_absolute_uri(f"/portal/{link.token}")
+            )
+            ok, wa_info = send_whatsapp_template_message(
+                created_lead.phone,
+                created_lead.name,
+                portal_url,
+            )
+            whatsapp_simulated = bool(isinstance(wa_info, dict) and wa_info.get("simulated"))
+            created_lead.whatsapp_sent = bool(ok and not whatsapp_simulated)
+            created_lead.save(update_fields=["matched_count", "whatsapp_sent"])
+
         return Response(
             {
                 "matched_count": len(matched_photos),
                 "similarity_threshold": threshold,
                 "photos": matched_photos,
+                "lead_id": created_lead.id if created_lead else None,
+                "whatsapp_sent": created_lead.whatsapp_sent if created_lead else False,
+                "whatsapp_simulated": whatsapp_simulated,
             },
             status=status.HTTP_200_OK,
         )
@@ -251,6 +360,11 @@ class PublicDownloadPhotosZipAPIView(APIView):
 
         event = link.event
         photos = event.photos.all()
+        photo_ids_param = (request.query_params.get("photo_ids") or "").strip()
+        if photo_ids_param:
+            ids = [int(x) for x in photo_ids_param.split(",") if x.strip().isdigit()]
+            if ids:
+                photos = photos.filter(id__in=ids)
 
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -258,7 +372,10 @@ class PublicDownloadPhotosZipAPIView(APIView):
                 if photo.image and photo.image.storage.exists(photo.image.name):
                     arcname = photo.file_name or f"photo_{idx}.jpg"
                     with photo.image.open("rb") as f:
-                        zf.writestr(arcname, f.read())
+                        raw_bytes = f.read()
+                    if event.watermark_enabled:
+                        raw_bytes = apply_watermark_bytes(raw_bytes, arcname, event)
+                    zf.writestr(arcname, raw_bytes)
 
         zip_buffer.seek(0)
         filename = f"{event.name.replace(' ', '_')}_photos.zip"
@@ -296,5 +413,12 @@ class PublicDownloadSinglePhotoAPIView(APIView):
             return Response({"error": "Image file not found on storage."}, status=status.HTTP_404_NOT_FOUND)
 
         filename = photo.file_name or f"photo_{photo.id}.jpg"
+        if event.watermark_enabled:
+            with photo.image.open("rb") as f:
+                watermarked = apply_watermark_bytes(f.read(), filename, event)
+            response = HttpResponse(watermarked, content_type="image/jpeg")
+            response["Content-Disposition"] = f'attachment; filename="{filename}"'
+            return response
+
         response = FileResponse(photo.image.open("rb"), as_attachment=True, filename=filename)
         return response

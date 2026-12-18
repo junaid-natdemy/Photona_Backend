@@ -18,9 +18,22 @@ class EventShareLink(models.Model):
         unique=True,
         editable=False,
     )
+    label = models.CharField(
+        max_length=255,
+        default="Guest Portal Link",
+        help_text="Studio-visible label for this share link.",
+    )
     is_all_photos_accessible = models.BooleanField(
         default=True,
         help_text="If True, guests can view all photos. If False, guests must use selfie search.",
+    )
+    allow_upload = models.BooleanField(
+        default=True,
+        help_text="Allow guests to upload a selfie photo from gallery.",
+    )
+    allow_back_camera = models.BooleanField(
+        default=True,
+        help_text="Allow guests to switch to rear camera during selfie search.",
     )
     pin_code = models.CharField(
         max_length=32,
@@ -52,3 +65,36 @@ class EventShareLink(models.Model):
     @property
     def has_pin(self):
         return bool(self.pin_code)
+
+
+class GuestLead(models.Model):
+    """
+    Lead captured when a guest performs an AI selfie search on a shared portal
+    (matching Photona-Trail/gallery/models.py::GuestLead).
+    """
+    event = models.ForeignKey(
+        Event,
+        on_delete=models.CASCADE,
+        related_name="leads",
+    )
+    share_link = models.ForeignKey(
+        EventShareLink,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="leads",
+    )
+    name = models.CharField(max_length=255)
+    age = models.PositiveIntegerField(null=True, blank=True)
+    phone = models.CharField(max_length=50)
+    email = models.EmailField(blank=True, null=True)
+    selfie = models.ImageField(upload_to="leads/selfies/", null=True, blank=True)
+    matched_count = models.PositiveIntegerField(default=0)
+    whatsapp_sent = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.name} ({self.phone}) - {self.event.name}"

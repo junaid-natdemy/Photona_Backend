@@ -49,3 +49,12 @@ class ReclusterResponseSerializer(serializers.Serializer):
     message = serializers.CharField()
     event_id = serializers.IntegerField()
 
+
+class MergePeopleSerializer(serializers.Serializer):
+    target_person_id = serializers.IntegerField()
+    source_person_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        min_length=1,
+    )
+    new_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
+

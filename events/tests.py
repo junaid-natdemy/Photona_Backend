@@ -38,9 +38,11 @@ class EventsAPITests(TestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.access_token}")
 
     def test_create_and_list_event(self):
-        # 1. Create Event
+        # 1. Create Event (with Photona-Trail compatible fields + UI metadata)
         payload = {
             "name": "Sarah & Michael Royal Wedding",
+            "event_type": "Wedding",
+            "location": "Kochi, Kerala",
             "description": "Grand reception at The Beverly Hills Hotel",
             "event_date": "2026-11-15",
             "thumbnail": create_test_image("cover.jpg"),
@@ -48,6 +50,11 @@ class EventsAPITests(TestCase):
         res = self.client.post("/api/events/", payload, format="multipart")
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res.data["name"], "Sarah & Michael Royal Wedding")
+        self.assertEqual(res.data["event_type"], "Wedding")
+        self.assertEqual(res.data["location"], "Kochi, Kerala")
+        self.assertEqual(res.data["compression_percentage"], 100)
+        self.assertTrue(res.data["slug"].startswith("sarah-michael-royal-wedding-"))
+        self.assertIn("/covers/luxe-studios/", res.data["cover_url"])
         self.assertIn("stats", res.data)
         event_id = res.data["id"]
 
@@ -56,6 +63,9 @@ class EventsAPITests(TestCase):
         self.assertEqual(list_res.status_code, status.HTTP_200_OK)
         self.assertEqual(list_res.data["count"], 1)
         self.assertEqual(list_res.data["results"][0]["id"], event_id)
+        self.assertEqual(list_res.data["results"][0]["location"], "Kochi, Kerala")
+        self.assertEqual(list_res.data["results"][0]["people_count"], 0)
+        self.assertEqual(list_res.data["results"][0]["total_storage_bytes"], 0)
 
     def test_retrieve_and_patch_event(self):
         event = Event.objects.create(
@@ -163,4 +173,145 @@ class EventsAPITests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res["Content-Type"], "application/zip")
         self.assertIn("attachment", res["Content-Disposition"])
+
+    def test_upload_with_compression_and_photona_trail_paths(self):
+        event = Event.objects.create(tenant=self.tenant, name="Compression Test")
+        img = create_test_image("bride.jpg", size=(400, 200))
+
+        res = self.client.post(
+            f"/api/events/{event.id}/upload/",
+            {"photos": [img], "compression_percentage": 50},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        photo_data = res.data["photos"][0]
+        self.assertEqual(photo_data["width"], 200)
+        self.assertEqual(photo_data["height"], 100)
+        self.assertIn(f"/events/luxe-studios/{event.slug}/", photo_data["original_url"])
+        self.assertIn(f"/thumbnails/luxe-studios/{event.slug}/", photo_data["thumbnail_url"])
+
+        event.refresh_from_db()
+        self.assertEqual(event.compression_percentage, 50)
+
+    def test_non_destructive_preset_update_and_bulk_apply(self):
+        event = Event.objects.create(tenant=self.tenant, name="Preset Test")
+        photo = EventPhoto.objects.create(
+            event=event,
+            image=create_test_image("raw.jpg"),
+            file_name="raw.jpg",
+            file_hash="hash_preset_1",
+        )
+
+        # Single photo non-destructive preset + crop update
+        patch_res = self.client.patch(
+            f"/api/events/{event.id}/photos/{photo.id}/",
+            {
+                "preset_name": "wedding_warm",
+                "preset_settings": {"exposure": 10, "crop": {"aspectRatio": "16:9"}},
+            },
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.data["preset_name"], "wedding_warm")
+        self.assertEqual(patch_res.data["preset_settings"]["exposure"], 10)
+
+        # Bulk apply preset across event
+        bulk_res = self.client.post(
+            f"/api/events/{event.id}/photos/apply-preset/",
+            {"preset_name": "bw", "preset_settings": {"bw": True}, "apply_as_event_default": True},
+            format="json",
+        )
+        self.assertEqual(bulk_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_res.data["updated_count"], 1)
+        photo.refresh_from_db()
+        event.refresh_from_db()
+        self.assertEqual(photo.preset_name, "bw")
+        self.assertEqual(event.default_preset, "bw")
+
+    def test_gdrive_import_validation_status_and_cancel(self):
+        from unittest.mock import patch
+        from events.gdrive_utils import extract_gdrive_id
+
+        self.assertEqual(
+            extract_gdrive_id("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz1234"),
+            "1AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+        )
+        self.assertIsNone(extract_gdrive_id("https://example.com/not-drive"))
+
+        event = Event.objects.create(tenant=self.tenant, name="Drive Event")
+
+        bad_res = self.client.post(
+            f"/api/events/{event.id}/gdrive-import/",
+            {"gdrive_url": "https://example.com/bad"},
+            format="json",
+        )
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        with patch("threading.Thread.start") as mock_start:
+            start_res = self.client.post(
+                f"/api/events/{event.id}/gdrive-import/",
+                {
+                    "gdrive_url": "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+                    "compression_percentage": 75,
+                },
+                format="json",
+            )
+            self.assertEqual(start_res.status_code, status.HTTP_202_ACCEPTED)
+            mock_start.assert_called_once()
+
+        event.refresh_from_db()
+        self.assertEqual(event.compression_percentage, 75)
+
+        status_res = self.client.get(f"/api/events/{event.id}/gdrive-import/status/")
+        self.assertEqual(status_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(status_res.data["active"])
+
+        cancel_res = self.client.post(f"/api/events/{event.id}/gdrive-import/cancel/")
+        self.assertEqual(cancel_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(cancel_res.data["cancelled"])
+
+        status_after = self.client.get(f"/api/events/{event.id}/gdrive-import/status/")
+        self.assertFalse(status_after.data["active"])
+
+    def test_watermark_update_and_organizer_ai_search(self):
+        from unittest.mock import patch
+
+        event = Event.objects.create(tenant=self.tenant, name="WM & Search Event")
+        photo = EventPhoto.objects.create(
+            event=event,
+            image=create_test_image("wm.jpg", size=(400, 400)),
+            file_name="wm.jpg",
+            file_hash="hash_wm_1",
+        )
+
+        wm_res = self.client.patch(
+            f"/api/events/{event.id}/watermark/",
+            {
+                "watermark_enabled": "true",
+                "watermark_type": "text",
+                "watermark_text": "Studio Photona",
+                "watermark_position": "bottom-right",
+                "watermark_opacity": "80",
+                "watermark_size": "30",
+            },
+            format="multipart",
+        )
+        self.assertEqual(wm_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(wm_res.data["watermark_enabled"])
+        self.assertEqual(wm_res.data["watermark_config"]["text"], "Studio Photona")
+
+        with patch(
+            "ai_engine.search.search_event_photos_by_selfie",
+            return_value=[{"photo_id": photo.id, "similarity_score": 0.87, "photo": photo}],
+        ):
+            search_res = self.client.post(
+                f"/api/events/{event.id}/ai-search/",
+                {"selfie": create_test_image("selfie.jpg")},
+                format="multipart",
+            )
+            self.assertEqual(search_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(search_res.data["matched_count"], 1)
+            self.assertEqual(search_res.data["matches"][0]["similarity_score"], 0.87)
+
+
 

@@ -2,25 +2,41 @@ import uuid
 import hashlib
 import io
 import os
-from PIL import Image
+from PIL import Image, ImageOps
 from django.db import models
 from django.core.files.base import ContentFile
+from django.utils import timezone
+from django.utils.text import slugify
 from authentication.models import Tenant
 
 
+def _event_organizer_and_slug(event):
+    if event and event.tenant_id and event.tenant:
+        organizer = slugify(event.tenant.name) or f"tenant-{event.tenant_id}"
+    else:
+        organizer = "unassigned"
+    event_slug = event.slug if (event and event.slug) else "unassigned"
+    return organizer, event_slug
+
+
 def event_thumbnail_path(instance, filename):
-    ext = filename.split(".")[-1]
-    return f"events/{instance.id or 'temp'}/thumbnails/{uuid.uuid4().hex[:8]}.{ext}"
+    organizer, event_slug = _event_organizer_and_slug(instance)
+    return f"covers/{organizer}/{event_slug}/{filename}"
+
+
+def event_watermark_path(instance, filename):
+    organizer, event_slug = _event_organizer_and_slug(instance)
+    return f"watermarks/{organizer}/{event_slug}/{filename}"
 
 
 def photo_original_path(instance, filename):
-    ext = filename.split(".")[-1]
-    return f"events/{instance.event_id}/photos/{uuid.uuid4().hex[:12]}.{ext}"
+    organizer, event_slug = _event_organizer_and_slug(instance.event)
+    return f"events/{organizer}/{event_slug}/{filename}"
 
 
 def photo_thumbnail_path(instance, filename):
-    ext = filename.split(".")[-1]
-    return f"events/{instance.event_id}/thumbnails/{uuid.uuid4().hex[:12]}.{ext}"
+    organizer, event_slug = _event_organizer_and_slug(instance.event)
+    return f"thumbnails/{organizer}/{event_slug}/{filename}"
 
 
 class Event(models.Model):
@@ -40,6 +56,9 @@ class Event(models.Model):
         related_name="events",
     )
     name = models.CharField(max_length=200)
+    slug = models.SlugField(max_length=255, unique=True, null=True, blank=True)
+    event_type = models.CharField(max_length=100, blank=True, default="")
+    location = models.CharField(max_length=200, blank=True, default="")
     description = models.TextField(null=True, blank=True)
     thumbnail = models.ImageField(
         upload_to=event_thumbnail_path,
@@ -47,6 +66,20 @@ class Event(models.Model):
         blank=True,
     )
     event_date = models.DateField(null=True, blank=True)
+    compression_percentage = models.IntegerField(default=100)
+    default_preset = models.CharField(max_length=100, default="original", blank=True)
+    default_preset_settings = models.JSONField(default=dict, blank=True)
+
+    # Watermark Settings (aligned with Photona-Trail)
+    watermark_enabled = models.BooleanField(default=False)
+    watermark_type = models.CharField(max_length=20, default="text")
+    watermark_text = models.CharField(max_length=120, blank=True, default="")
+    watermark_image = models.ImageField(upload_to=event_watermark_path, null=True, blank=True)
+    watermark_position = models.CharField(max_length=30, default="bottom-right")
+    watermark_opacity = models.IntegerField(default=75)
+    watermark_size = models.IntegerField(default=25)
+
+    expires_at = models.DateTimeField(null=True, blank=True)
     public_token = models.UUIDField(
         default=uuid.uuid4,
         unique=True,
@@ -63,6 +96,31 @@ class Event(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            base = slugify(self.name) or "event"
+            self.slug = f"{base}-{uuid.uuid4().hex[:4]}"
+        super().save(*args, **kwargs)
+
+    @property
+    def is_expired(self):
+        if not self.expires_at:
+            return False
+        return timezone.now() > self.expires_at
+
+    def get_watermark_config(self):
+        if not self.watermark_enabled:
+            return None
+        return {
+            "enabled": True,
+            "type": self.watermark_type or "text",
+            "text": self.watermark_text or self.name,
+            "image_url": self.watermark_image.url if self.watermark_image else None,
+            "position": self.watermark_position or "bottom-right",
+            "opacity": self.watermark_opacity or 75,
+            "size": self.watermark_size or 25,
+        }
 
     def __str__(self):
         return f"{self.name} (Tenant: {self.tenant.name})"
@@ -113,6 +171,8 @@ class EventPhoto(models.Model):
         default="pending",
     )
     face_count = models.PositiveIntegerField(default=0)
+    preset_name = models.CharField(max_length=100, default="original", blank=True)
+    preset_settings = models.JSONField(default=dict, blank=True)
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -144,8 +204,9 @@ class EventPhoto(models.Model):
                 self.file_hash = hashlib.sha256(content).hexdigest()
                 self.file_size = len(content)
 
-                # Read image dimensions & generate thumbnail
+                # Read image dimensions & generate thumbnail (respecting EXIF orientation)
                 with Image.open(io.BytesIO(content)) as img:
+                    img = ImageOps.exif_transpose(img)
                     self.width, self.height = img.size
 
                     # Create thumbnail

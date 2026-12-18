@@ -1,3 +1,4 @@
+from unittest.mock import patch
 from django.test import TestCase
 from django.core.cache import cache
 from rest_framework.test import APIClient
@@ -205,3 +206,91 @@ class AuthenticationAPITests(TestCase):
         res = self.client.post("/api/auth/token/refresh/", refresh_payload, format="json")
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertIn("access", res.data)
+
+    @patch("authentication.views.verify_google_token")
+    def test_google_new_user_onboarding_and_returning_login(self, mock_verify_google):
+        mock_verify_google.return_value = {
+            "email": "studio.google@example.com",
+            "first_name": "Elena",
+            "last_name": "Vance",
+            "provider": "google",
+        }
+
+        # Step 1: First-time Google sign-in returns tempToken (no DB user yet)
+        res = self.client.post("/api/auth/google/", {"token": "mock-google-token"}, format="json")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["isVerifiedAndOnboarded"])
+        self.assertIn("tempToken", res.data)
+        self.assertFalse(User.objects.filter(email="studio.google@example.com").exists())
+        temp_token = res.data["tempToken"]
+
+        # Step 2: Complete onboarding with username + businessName
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {temp_token}")
+        onboard_res = self.client.post(
+            "/api/auth/complete-onboarding/",
+            {"username": "elenastudio", "businessName": "Elena Vance Studio"},
+            format="json",
+        )
+        self.client.credentials()
+        self.assertEqual(onboard_res.status_code, status.HTTP_201_CREATED)
+        self.assertIn("tokens", onboard_res.data)
+        self.assertEqual(onboard_res.data["user"]["businessName"], "Elena Vance Studio")
+        self.assertTrue(User.objects.filter(email="studio.google@example.com").exists())
+        self.assertTrue(Tenant.objects.filter(name="Elena Vance Studio").exists())
+
+        # Step 3: Returning Google sign-in logs in immediately
+        res_returning = self.client.post("/api/auth/google/", {"token": "mock-google-token"}, format="json")
+        self.assertEqual(res_returning.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_returning.data["isVerifiedAndOnboarded"])
+        self.assertIn("tokens", res_returning.data)
+
+    @patch("authentication.views.verify_apple_token")
+    def test_apple_new_user_onboarding_and_returning_login(self, mock_verify_apple):
+        mock_verify_apple.return_value = {
+            "email": "studio.apple@privaterelay.appleid.com",
+            "first_name": "Liam",
+            "last_name": "Kerr",
+            "provider": "apple",
+        }
+
+        # Step 1: First-time Apple sign-in
+        res = self.client.post(
+            "/api/auth/apple/",
+            {"token": {"id_token": "mock-apple-jwt", "user": {"name": {"firstName": "Liam", "lastName": "Kerr"}}}},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["isVerifiedAndOnboarded"])
+        temp_token = res.data["tempToken"]
+
+        # Step 2: Complete onboarding
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {temp_token}")
+        onboard_res = self.client.post(
+            "/api/auth/complete-onboarding/",
+            {"username": "liamkerr", "businessName": "Kerr Weddings"},
+            format="json",
+        )
+        self.client.credentials()
+        self.assertEqual(onboard_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(onboard_res.data["user"]["username"], "liamkerr")
+
+        # Step 3: Returning Apple sign-in
+        res_returning = self.client.post("/api/auth/apple/", {"token": "mock-apple-jwt"}, format="json")
+        self.assertEqual(res_returning.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_returning.data["isVerifiedAndOnboarded"])
+        self.assertIn("tokens", res_returning.data)
+
+    @patch("authentication.views.verify_google_token", side_effect=ValueError("Invalid or expired Google access token."))
+    def test_social_auth_invalid_token_and_expired_onboarding(self, _mock_verify):
+        res = self.client.post("/api/auth/google/", {"token": "bad-token"}, format="json")
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Invalid or expired Google access token.", res.data["error"])
+
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer nonexistent-token")
+        onboard_res = self.client.post(
+            "/api/auth/complete-onboarding/",
+            {"username": "newstudio", "businessName": "New Studio"},
+            format="json",
+        )
+        self.client.credentials()
+        self.assertEqual(onboard_res.status_code, status.HTTP_400_BAD_REQUEST)

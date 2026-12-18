@@ -141,3 +141,72 @@ class GuestsAPITests(TestCase):
         photo_res = anon_client.get(f"/api/public/events/{link.token}/download/{self.photo.id}/")
         self.assertEqual(photo_res.status_code, status.HTTP_200_OK)
         self.assertIn("attachment", photo_res["Content-Disposition"])
+
+    def test_share_link_update_delete_and_watermarked_download(self):
+        link = EventShareLink.objects.create(
+            event=self.event,
+            label="VIP Guests",
+            is_all_photos_accessible=True,
+        )
+        patch_res = self.client.patch(
+            f"/api/events/{self.event.id}/links/{link.id}/",
+            {"label": "Family Link", "is_active": False},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.data["label"], "Family Link")
+        self.assertFalse(patch_res.data["is_active"])
+
+        # Re-enable link and enable watermark on event
+        self.client.patch(
+            f"/api/events/{self.event.id}/links/{link.id}/",
+            {"is_active": True},
+            format="json",
+        )
+        self.event.watermark_enabled = True
+        self.event.watermark_text = "Photona Studio"
+        self.event.save()
+
+        anon_client = APIClient()
+        portal_res = anon_client.get(f"/api/public/events/{link.token}/?page=1&page_size=20")
+        self.assertEqual(portal_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(portal_res.data["event"]["watermark_enabled"])
+        self.assertIn("pagination", portal_res.data)
+
+        wm_photo_res = anon_client.get(f"/api/public/events/{link.token}/download/{self.photo.id}/")
+        self.assertEqual(wm_photo_res.status_code, status.HTTP_200_OK)
+        self.assertGreater(len(wm_photo_res.content), 0)
+
+        del_res = self.client.delete(f"/api/events/{self.event.id}/links/{link.id}/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(EventShareLink.objects.filter(id=link.id).exists())
+
+    def test_guest_lead_capture_and_whatsapp_simulation(self):
+        link = EventShareLink.objects.create(
+            event=self.event,
+            is_all_photos_accessible=False,
+        )
+        anon_client = APIClient()
+        selfie_file = create_test_image("lead_selfie.jpg")
+
+        search_res = anon_client.post(
+            f"/api/public/events/{link.token}/selfie-search/",
+            {
+                "selfie": selfie_file,
+                "guest_name": "Arjun",
+                "guest_phone": "9876543210",
+                "guest_age": "26",
+                "guest_email": "arjun@example.com",
+            },
+            format="multipart",
+        )
+        self.assertEqual(search_res.status_code, status.HTTP_200_OK)
+        self.assertIsNotNone(search_res.data["lead_id"])
+        self.assertTrue(search_res.data["whatsapp_simulated"])
+        self.assertFalse(search_res.data["whatsapp_sent"])
+
+        leads_res = self.client.get(f"/api/events/{self.event.id}/leads/")
+        self.assertEqual(leads_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(leads_res.data), 1)
+        self.assertEqual(leads_res.data[0]["name"], "Arjun")
+        self.assertEqual(leads_res.data[0]["phone"], "9876543210")

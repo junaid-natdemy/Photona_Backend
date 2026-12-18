@@ -145,4 +145,62 @@ class PeopleAPITests(TestCase):
         self.event.refresh_from_db()
         self.assertEqual(self.event.ai_status, "ready")
 
+    def test_named_person_preserved_on_recluster(self):
+        import numpy as np
+        from people.models import FaceEmbedding
+        from ai_engine.clustering import run_clustering_for_event
+
+        p_new = EventPhoto.objects.create(event=self.event, file_name="new_p.jpg")
+        vec = np.ones(512, dtype=np.float32)
+        vec /= np.linalg.norm(vec)
+
+        self.person.name = "Bride"
+        self.person.is_named = True
+        self.person.save()
+
+        FaceEmbedding.objects.create(
+            photo=self.photo1,
+            person=self.person,
+            embedding_data=vec.tolist(),
+            bbox=[10, 10, 50, 50],
+            detection_score=0.95,
+        )
+        FaceEmbedding.objects.create(
+            photo=p_new,
+            embedding_data=vec.tolist(),
+            bbox=[15, 15, 55, 55],
+            detection_score=0.96,
+        )
+
+        run_clustering_for_event(self.event.id)
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.name, "Bride")
+        self.assertTrue(self.person.is_named)
+        self.assertEqual(self.person.face_count, 2)
+        self.assertTrue(self.person.photos.filter(id=p_new.id).exists())
+
+    def test_merge_people_api(self):
+        person2 = EventPerson.objects.create(
+            event=self.event,
+            name="Person 2",
+            face_count=2,
+        )
+        person2.photos.add(self.photo2)
+
+        res = self.client.post(
+            f"/api/events/{self.event.id}/people/merge/",
+            {
+                "target_person_id": self.person.id,
+                "source_person_ids": [person2.id],
+                "new_name": "Groom & Friend",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["name"], "Groom & Friend")
+        self.assertTrue(res.data["is_named"])
+        self.assertEqual(res.data["face_count"], self.person.face_count + 2)
+        self.assertFalse(EventPerson.objects.filter(id=person2.id).exists())
+
+
 

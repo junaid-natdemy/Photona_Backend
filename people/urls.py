@@ -6,6 +6,7 @@ from .views import (
     RenamePersonAPIView,
     DownloadPersonPhotosZipAPIView,
     ReclusterEventPeopleAPIView,
+    MergePeopleAPIView,
 )
 
 app_name = "people"
@@ -16,5 +17,6 @@ urlpatterns = [
     path("<int:event_id>/people/<int:person_id>/rename/", RenamePersonAPIView.as_view(), name="rename_person"),
     path("<int:event_id>/people/<int:person_id>/download/", DownloadPersonPhotosZipAPIView.as_view(), name="download_person_photos"),
     path("<int:event_id>/people/recluster/", ReclusterEventPeopleAPIView.as_view(), name="recluster_people"),
+    path("<int:event_id>/people/merge/", MergePeopleAPIView.as_view(), name="merge_people"),
 ]
 

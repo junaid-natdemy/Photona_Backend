@@ -1,3 +1,4 @@
+import gc
 import queue
 import sys
 import threading
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 _photo_queue = queue.Queue()
 _worker_thread = None
 _worker_lock = threading.Lock()
+_queued_photo_ids = set()
+_queued_lock = threading.Lock()
 
 
 def process_photo_embeddings(photo_id: int) -> int:
@@ -33,7 +36,11 @@ def process_photo_embeddings(photo_id: int) -> int:
     photo.save(update_fields=["processing_status"])
 
     try:
-        faces = extract_faces_from_image(photo.image)
+        # Prefer 600px thumbnail (saves ~95% RAM & S3 I/O, matching Photona-Trail)
+        source_field = photo.thumbnail if photo.thumbnail else photo.image
+        faces = extract_faces_from_image(source_field)
+        if not faces and photo.thumbnail and photo.image:
+            faces = extract_faces_from_image(photo.image)
 
         embeddings_to_create = []
         for face in faces:
@@ -61,6 +68,8 @@ def process_photo_embeddings(photo_id: int) -> int:
         photo.processing_status = "failed"
         photo.save(update_fields=["processing_status"])
         return 0
+    finally:
+        gc.collect()
 
 
 def _worker_loop():
@@ -80,7 +89,12 @@ def _worker_loop():
                 if auto_cluster:
                     try:
                         photo = EventPhoto.objects.get(id=photo_id)
-                        run_clustering_for_event(photo.event_id)
+                        remaining = EventPhoto.objects.filter(
+                            event_id=photo.event_id,
+                            processing_status__in=["pending", "processing"],
+                        ).exists()
+                        if not remaining:
+                            run_clustering_for_event(photo.event_id)
                     except Exception as e:
                         logger.error("Auto-clustering error: %s", e)
 
@@ -91,6 +105,12 @@ def _worker_loop():
         except Exception as e:
             logger.error("Error in AI worker loop: %s", e)
         finally:
+            try:
+                if "item" in locals() and item and item[0] == "process_photo":
+                    with _queued_lock:
+                        _queued_photo_ids.discard(item[1][0])
+            except Exception:
+                pass
             connection.close()
             _photo_queue.task_done()
 
@@ -108,11 +128,20 @@ def start_ai_worker():
             _worker_thread.start()
 
 
+def is_photo_queued(photo_id: int) -> bool:
+    with _queued_lock:
+        return photo_id in _queued_photo_ids
+
+
 def queue_photo_for_processing(photo_id: int, auto_cluster: bool = True):
     """Enqueue a photo for asynchronous face detection."""
     if "test" in sys.argv:
         # In unit tests, don't spawn async workers on in-memory SQLite to avoid table locks
         return
+    with _queued_lock:
+        if photo_id in _queued_photo_ids:
+            return
+        _queued_photo_ids.add(photo_id)
     start_ai_worker()
     _photo_queue.put(("process_photo", (photo_id, auto_cluster)))
 

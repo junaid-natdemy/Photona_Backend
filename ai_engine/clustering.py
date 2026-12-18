@@ -18,12 +18,13 @@ def crop_face_avatar(photo: EventPhoto, bbox: Optional[List[int]]) -> Optional[C
     Crop the face bounding box from a photo to use as a crisp avatar for EventPerson.
     Adds 20% margin around face if possible.
     """
-    if not photo.image or not bbox or len(bbox) < 4:
+    source_field = photo.thumbnail if photo.thumbnail else photo.image
+    if not source_field or not bbox or len(bbox) < 4:
         return None
 
     try:
-        photo.image.seek(0)
-        with Image.open(photo.image) as img:
+        source_field.seek(0)
+        with Image.open(source_field) as img:
             img_w, img_h = img.size
             x1, y1, x2, y2 = bbox
             fw, fh = x2 - x1, y2 - y1
@@ -118,31 +119,72 @@ def run_clustering_for_event(event_id: int) -> int:
     clusters.sort(key=lambda c: len(c["photo_ids"]), reverse=True)
 
     with transaction.atomic():
-        # Keep existing custom names if re-clustering
-        existing_named_people = {
-            p.id: p.name for p in EventPerson.objects.filter(event=event, is_named=True)
-        }
+        # Compute centroids for existing custom-named people so names & avatars are preserved
+        named_centroids: List[Dict[str, Any]] = []
+        for named_person in EventPerson.objects.filter(event=event, is_named=True).prefetch_related("embeddings"):
+            vecs = []
+            for emb in named_person.embeddings.all():
+                v = emb.get_numpy_embedding()
+                n = np.linalg.norm(v)
+                if n > 0:
+                    vecs.append(v / n)
+            if vecs:
+                mean_v = np.mean(np.array(vecs), axis=0)
+                mean_n = np.linalg.norm(mean_v)
+                if mean_n > 0:
+                    named_centroids.append({
+                        "person": named_person,
+                        "centroid": mean_v / mean_n,
+                        "matched": False,
+                    })
 
-        # Clear existing un-named clusters or reset people relations
+        # Clear existing un-named clusters before rebuilding
         EventPerson.objects.filter(event=event, is_named=False).delete()
 
+        used_names = {nc["person"].name for nc in named_centroids}
         created_people = []
-        for idx, cluster in enumerate(clusters, start=1):
+        unnamed_idx = 1
+        for cluster in clusters:
             faces = cluster["faces"]
             photo_ids = list(cluster["photo_ids"])
             primary_face = max(faces, key=lambda f: f.detection_score)
             primary_photo = primary_face.photo
 
-            person = EventPerson.objects.create(
-                event=event,
-                name=f"Person {idx}",
-                face_count=len(faces),
-            )
+            # Match against preserved named people first
+            matched_named = None
+            best_named_sim = -1.0
+            for nc in named_centroids:
+                if nc["matched"]:
+                    continue
+                sim = float(np.dot(cluster["centroid"], nc["centroid"]))
+                if sim >= CLUSTERING_THRESHOLD and sim > best_named_sim:
+                    best_named_sim = sim
+                    matched_named = nc
 
-            # Crop face avatar
-            avatar_file = crop_face_avatar(primary_photo, primary_face.bbox)
-            if avatar_file:
-                person.avatar.save(f"person_{person.id}.jpg", avatar_file, save=True)
+            if matched_named is not None:
+                matched_named["matched"] = True
+                person = matched_named["person"]
+                person.face_count = len(faces)
+                person.save(update_fields=["face_count", "updated_at"])
+                if not person.avatar:
+                    avatar_file = crop_face_avatar(primary_photo, primary_face.bbox)
+                    if avatar_file:
+                        person.avatar.save(f"person_{person.id}.jpg", avatar_file, save=True)
+            else:
+                while f"Person {unnamed_idx}" in used_names:
+                    unnamed_idx += 1
+                next_name = f"Person {unnamed_idx}"
+                used_names.add(next_name)
+                person = EventPerson.objects.create(
+                    event=event,
+                    name=next_name,
+                    face_count=len(faces),
+                )
+                unnamed_idx += 1
+
+                avatar_file = crop_face_avatar(primary_photo, primary_face.bbox)
+                if avatar_file:
+                    person.avatar.save(f"person_{person.id}.jpg", avatar_file, save=True)
 
             # Associate photos
             photos_to_add = EventPhoto.objects.filter(id__in=photo_ids)

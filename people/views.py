@@ -1,5 +1,6 @@
 import io
 import zipfile
+from django.db import transaction
 from django.db.models import Count
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
@@ -12,12 +13,13 @@ from drf_spectacular.utils import extend_schema, OpenApiResponse
 
 from events.models import Event
 from events.serializers import EventPhotoSerializer
-from .models import EventPerson
+from .models import EventPerson, FaceEmbedding
 from .serializers import (
     EventPersonSerializer,
     RenamePersonSerializer,
     PersonPhotosResponseSerializer,
     ReclusterResponseSerializer,
+    MergePeopleSerializer,
 )
 
 
@@ -33,7 +35,13 @@ class EventPeopleListAPIView(APIView):
     )
     def get(self, request, event_id):
         event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
-        people = event.people.annotate(photo_count=Count("photos")).order_by("-face_count", "id")
+        # Clean up any orphaned 0-photo person clusters
+        event.people.annotate(pc=Count("photos")).filter(pc=0).delete()
+        people = (
+            event.people.annotate(photo_count=Count("photos"))
+            .filter(photo_count__gt=0)
+            .order_by("-face_count", "id")
+        )
         serializer = EventPersonSerializer(people, many=True, context={"request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -144,8 +152,18 @@ class ReclusterEventPeopleAPIView(APIView):
         event.save(update_fields=["ai_status"])
 
         try:
-            from ai_engine.worker import queue_event_reclustering
-            queue_event_reclustering(event.id)
+            from ai_engine.worker import queue_photo_for_processing, queue_event_reclustering
+
+            unscanned = list(
+                event.photos.filter(processing_status__in=["pending", "failed", "processing"])
+            )
+            if unscanned:
+                for photo in unscanned:
+                    photo.processing_status = "processing"
+                    photo.save(update_fields=["processing_status"])
+                    queue_photo_for_processing(photo.id, auto_cluster=True)
+            else:
+                queue_event_reclustering(event.id)
         except Exception as e:
             import logging
             logging.getLogger(__name__).warning("Could not queue reclustering: %s", e)
@@ -155,5 +173,57 @@ class ReclusterEventPeopleAPIView(APIView):
                 "message": "Face re-clustering queued successfully. Process running in background.",
                 "event_id": event.id,
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class MergePeopleAPIView(APIView):
+    """
+    Merge multiple detected person clusters into a single target person.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        request=MergePeopleSerializer,
+        responses={200: EventPersonSerializer},
+        description="Merge one or more person clusters into a target person.",
+    )
+    def post(self, request, event_id):
+        event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
+        serializer = MergePeopleSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        target_id = serializer.validated_data["target_person_id"]
+        source_ids = [
+            pid for pid in serializer.validated_data["source_person_ids"] if pid != target_id
+        ]
+        new_name = (serializer.validated_data.get("new_name") or "").strip()
+
+        target = get_object_or_404(EventPerson, id=target_id, event=event)
+        sources = list(EventPerson.objects.filter(id__in=source_ids, event=event))
+        if not sources:
+            return Response(
+                {"detail": "No valid source people provided to merge."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            for src in sources:
+                target.photos.add(*src.photos.all())
+                FaceEmbedding.objects.filter(person=src).update(person=target)
+                target.face_count += src.face_count
+                src.delete()
+
+            if new_name:
+                target.name = new_name
+                target.is_named = True
+            target.save(update_fields=["name", "is_named", "face_count", "updated_at"])
+
+        target_with_count = (
+            event.people.annotate(photo_count=Count("photos")).get(id=target.id)
+        )
+        return Response(
+            EventPersonSerializer(target_with_count, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )

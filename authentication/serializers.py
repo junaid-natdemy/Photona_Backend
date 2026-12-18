@@ -195,3 +195,30 @@ class PasswordChangeSerializer(serializers.Serializer):
 class LogoutSerializer(serializers.Serializer):
     refresh = serializers.CharField(required=False, help_text="Optional refresh token to blacklist.")
 
+
+class SocialAuthSerializer(serializers.Serializer):
+    token = serializers.JSONField(help_text="OAuth access_token, id_token, or provider payload")
+
+
+class CompleteOnboardingSerializer(serializers.Serializer):
+    username = serializers.CharField(max_length=150)
+    businessName = serializers.CharField(max_length=150, required=False)
+    tenant_name = serializers.CharField(max_length=150, required=False)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
+
+    def validate_username(self, value):
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise serializers.ValidationError("Username must be at least 3 characters.")
+        if User.objects.filter(username__iexact=cleaned).exists():
+            raise serializers.ValidationError("This username is already taken.")
+        return cleaned
+
+    def validate(self, attrs):
+        tenant_name = (attrs.get("businessName") or attrs.get("tenant_name") or "").strip()
+        if len(tenant_name) < 2:
+            raise serializers.ValidationError({"businessName": "Business or studio name must be at least 2 characters."})
+        attrs["tenant_name"] = tenant_name
+        return attrs
+
+

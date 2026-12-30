@@ -24,10 +24,10 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "verification") -> 
     In development, prints clearly to the terminal console.
     """
     subject_map = {
-        "register": "Welcome to Photona - Verify your email",
-        "login": "Photona - Security verification code",
+        "register": "Welcome to FraYou - Verify your email",
+        "login": "FraYou - Security verification code",
     }
-    subject = subject_map.get(purpose, "Photona - Verification Code")
+    subject = subject_map.get(purpose, "FraYou - Verification Code")
 
     action_text = "complete your studio registration" if purpose == "register" else "log in to your account"
 
@@ -36,7 +36,7 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "verification") -> 
         f"Your verification code to {action_text} is:\n\n"
         f"    {otp_code}\n\n"
         f"This code will expire in 10 minutes. If you did not request this, please ignore this email.\n\n"
-        f"Best regards,\nThe Photona Team"
+        f"Best regards,\nThe FraYou Team"
     )
 
     try:

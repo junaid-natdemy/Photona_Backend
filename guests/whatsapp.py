@@ -9,13 +9,18 @@ logger = logging.getLogger(__name__)
 def format_whatsapp_phone(raw_phone: str):
     """
     Normalize phone number to standard format with country code (no leading +).
-    Ported from Photona-Trail/gallery/whatsapp.py.
+    If raw_phone explicitly starts with '+' (e.g. '+6581234567', '+971501234567'),
+    preserve the supplied country code without forcing '91' on 10-digit totals.
     """
     if not raw_phone:
         return None
-    digits = re.sub(r"\D", "", str(raw_phone))
-    if not digits:
+    raw_str = str(raw_phone).strip()
+    has_plus = raw_str.startswith("+")
+    digits = re.sub(r"\D", "", raw_str)
+    if not digits or len(digits) < 7 or len(digits) > 15:
         return None
+    if has_plus:
+        return digits
     if len(digits) == 10:
         return f"91{digits}"
     if len(digits) == 11 and digits.startswith("0"):

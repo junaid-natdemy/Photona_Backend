@@ -6,6 +6,7 @@ from .views import (
     EventLeadsListAPIView,
     PublicEventPortalAPIView,
     PublicSelfieSearchAPIView,
+    PublicPersonalGalleryAPIView,
     PublicDownloadPhotosZipAPIView,
     PublicDownloadSinglePhotoAPIView,
 )
@@ -21,6 +22,7 @@ urlpatterns = [
     # Public guest portal
     path("public/events/<uuid:token>/", PublicEventPortalAPIView.as_view(), name="public_event_portal"),
     path("public/events/<uuid:token>/selfie-search/", PublicSelfieSearchAPIView.as_view(), name="public_selfie_search"),
+    path("public/album/<uuid:token>/", PublicPersonalGalleryAPIView.as_view(), name="public_personal_album"),
     path("public/events/<uuid:token>/download-zip/", PublicDownloadPhotosZipAPIView.as_view(), name="public_download_zip"),
     path("public/events/<uuid:token>/download/<int:photo_id>/", PublicDownloadSinglePhotoAPIView.as_view(), name="public_download_single"),
 ]

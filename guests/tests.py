@@ -210,3 +210,14 @@ class GuestsAPITests(TestCase):
         self.assertEqual(len(leads_res.data), 1)
         self.assertEqual(leads_res.data[0]["name"], "Arjun")
         self.assertEqual(leads_res.data[0]["phone"], "9876543210")
+
+    def test_format_whatsapp_phone_international_and_indian(self):
+        from guests.whatsapp import format_whatsapp_phone
+
+        self.assertEqual(format_whatsapp_phone("9876543210"), "919876543210")
+        self.assertEqual(format_whatsapp_phone("09876543210"), "919876543210")
+        self.assertEqual(format_whatsapp_phone("+919876543210"), "919876543210")
+        self.assertEqual(format_whatsapp_phone("+971501234567"), "971501234567")
+        # 10-digit total with explicit '+' country code (e.g. Singapore +65) must NOT prepend 91
+        self.assertEqual(format_whatsapp_phone("+6581234567"), "6581234567")
+        self.assertEqual(format_whatsapp_phone("+14155551234"), "14155551234")

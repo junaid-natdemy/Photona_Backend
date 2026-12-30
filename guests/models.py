@@ -1,7 +1,7 @@
 import uuid
 from django.db import models
 from django.utils import timezone
-from events.models import Event
+from events.models import Event, EventPhoto
 
 
 class EventShareLink(models.Model):
@@ -98,3 +98,75 @@ class GuestLead(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.phone}) - {self.event.name}"
+
+
+class PersonalGalleryLink(models.Model):
+    """
+    Persistent personal gallery link generated when a guest searches via AI selfie search.
+    Matches Photona-Trail/gallery/models.py::PersonalGalleryLink so WhatsApp & Admin links
+    open the guest's matched photos directly without re-scanning.
+    """
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    event = models.ForeignKey(
+        Event,
+        on_delete=models.CASCADE,
+        related_name="personal_gallery_links",
+    )
+    share_link = models.ForeignKey(
+        EventShareLink,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="personal_links",
+    )
+    guest_lead = models.ForeignKey(
+        GuestLead,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="personal_links",
+    )
+    searcher_name = models.CharField(max_length=255, blank=True, default="")
+    photos = models.ManyToManyField(
+        EventPhoto,
+        related_name="personal_links",
+        blank=True,
+    )
+    match_scores = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    view_count = models.IntegerField(default=0)
+    last_viewed_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        name = self.searcher_name or (self.guest_lead.name if self.guest_lead else "Guest")
+        return f"Personal Gallery: {name} - {self.event.name} ({self.token})"
+
+    @property
+    def is_expired(self):
+        now = timezone.now()
+        if self.expires_at and now > self.expires_at:
+            return True
+        if self.event and self.event.expires_at and now > self.event.expires_at:
+            return True
+        if self.share_link and self.share_link.is_expired:
+            return True
+        return False
+
+    @property
+    def is_accessible(self):
+        return self.is_active and not self.is_expired
+
+    def get_effective_expires_at(self):
+        candidates = []
+        if self.expires_at:
+            candidates.append(self.expires_at)
+        if self.event and self.event.expires_at:
+            candidates.append(self.event.expires_at)
+        if self.share_link and self.share_link.expires_at:
+            candidates.append(self.share_link.expires_at)
+        return min(candidates) if candidates else None

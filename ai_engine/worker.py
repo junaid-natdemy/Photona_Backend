@@ -138,6 +138,23 @@ def queue_photo_for_processing(photo_id: int, auto_cluster: bool = True):
     if "test" in sys.argv:
         # In unit tests, don't spawn async workers on in-memory SQLite to avoid table locks
         return
+    from django.conf import settings
+    if getattr(settings, "USE_CELERY", False):
+        event_id = EventPhoto.objects.filter(id=photo_id).values_list("event_id", flat=True).first()
+        if event_id:
+            from django.core.cache import cache
+            lock_key = f"ai_indexing_active_{event_id}"
+            if cache.add(lock_key, True, timeout=180):
+                try:
+                    from events.tasks import process_event_fair_chunk_task
+                    process_event_fair_chunk_task.delay(event_id)
+                except Exception as exc:
+                    cache.delete(lock_key)
+                    logger.warning("Celery AI dispatch failed, falling back to thread: %s", exc)
+                else:
+                    return
+            else:
+                return
     with _queued_lock:
         if photo_id in _queued_photo_ids:
             return
@@ -150,6 +167,14 @@ def queue_event_reclustering(event_id: int):
     """Enqueue an event for asynchronous face reclustering."""
     if "test" in sys.argv:
         return
+    from django.conf import settings
+    if getattr(settings, "USE_CELERY", False):
+        try:
+            from events.tasks import run_event_clustering_task
+            run_event_clustering_task.delay(event_id)
+            return
+        except Exception as exc:
+            logger.warning("Celery clustering dispatch failed, falling back to thread: %s", exc)
     start_ai_worker()
     _photo_queue.put(("recluster_event", event_id))
 

@@ -38,7 +38,7 @@ INSTALLED_APPS = [
     'rest_framework_simplejwt.token_blacklist',
     'drf_spectacular',
 
-    # Photona API modular apps
+    # FraYou API modular apps
     'authentication',
     'events',
     'dashboard',
@@ -78,13 +78,26 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'photona_api.wsgi.application'
 
-# Database
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+# Database (PostgreSQL when DB_NAME is set, SQLite fallback for local dev)
+if os.environ.get('DB_NAME'):
+    DATABASES = {
+        'default': {
+            'ENGINE': os.environ.get('DB_ENGINE', 'django.db.backends.postgresql'),
+            'NAME': os.environ.get('DB_NAME'),
+            'USER': os.environ.get('DB_USER', 'postgres'),
+            'PASSWORD': os.environ.get('DB_PASSWORD', ''),
+            'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
+            'PORT': os.environ.get('DB_PORT', '5432'),
+            'CONN_MAX_AGE': int(os.environ.get('DB_CONN_MAX_AGE', 60)),
+        }
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
+        }
+    }
 
 # Password validation
 if not DEBUG:
@@ -160,32 +173,64 @@ SIMPLE_JWT = {
 # drf-spectacular (OpenAPI 3.0 & Swagger UI)
 # =====================================================
 SPECTACULAR_SETTINGS = {
-    'TITLE': 'Photona REST API',
-    'DESCRIPTION': 'Official REST API Specification for Photona Luxe Studio & Event Gallery',
+    'TITLE': 'FraYou REST API',
+    'DESCRIPTION': 'Official REST API Specification for FraYou Luxe Studio & Event Gallery',
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
     'COMPONENT_SPLIT_REQUEST': True,
 }
 
 # =====================================================
-# Caching Configuration (For OTP & Session Throttling)
+# Caching Configuration (Redis when USE_REDIS=True, FileBasedCache locally)
 # =====================================================
-CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
-        'LOCATION': BASE_DIR / '.cache',
-        'TIMEOUT': 600,  # 10 minutes default TTL
-        'OPTIONS': {
-            'MAX_ENTRIES': 10000,
+USE_REDIS = os.environ.get('USE_REDIS', 'False').lower() in ('true', '1', 't')
+if USE_REDIS:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': os.environ.get('REDIS_CACHE_URL', 'redis://127.0.0.1:6379/2'),
+            'TIMEOUT': 600,
         }
     }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': BASE_DIR / '.cache',
+            'TIMEOUT': 600,  # 10 minutes default TTL
+            'OPTIONS': {
+                'MAX_ENTRIES': 10000,
+            }
+        }
+    }
+
+# =====================================================
+# Celery Distributed Task Queue (3 Lanes: fast, ai, gdrive)
+# =====================================================
+USE_CELERY = os.environ.get('USE_CELERY', 'False').lower() in ('true', '1', 't')
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/1')
+CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://127.0.0.1:6379/1')
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = 'UTC'
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_TASK_DEFAULT_QUEUE = 'default'
+CELERY_TASK_ROUTES = {
+    'events.tasks.process_event_fair_chunk_task': {'queue': 'ai'},
+    'events.tasks.run_event_clustering_task': {'queue': 'ai'},
+    'events.tasks.run_gdrive_import_task': {'queue': 'gdrive'},
+    'events.tasks.delete_storage_keys_task': {'queue': 'fast'},
+    'events.tasks.send_whatsapp_template_task': {'queue': 'fast'},
 }
 
 # =====================================================
 # Email Configuration (Console Output for Development)
 # =====================================================
 EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
-DEFAULT_FROM_EMAIL = 'Photona Security <no-reply@photona.io>'
+DEFAULT_FROM_EMAIL = 'FraYou Security <no-reply@photona.io>'
 
 # =====================================================
 # Social OAuth Configuration (Google & Apple)
@@ -207,7 +252,10 @@ if USE_S3 and os.environ.get('AWS_ACCESS_KEY_ID'):
     AWS_SECRET_ACCESS_KEY = os.environ.get('AWS_SECRET_ACCESS_KEY')
     AWS_STORAGE_BUCKET_NAME = os.environ.get('AWS_STORAGE_BUCKET_NAME')
     AWS_S3_REGION_NAME = os.environ.get('AWS_S3_REGION_NAME', 'us-east-1')
-    AWS_S3_CUSTOM_DOMAIN = f'{AWS_STORAGE_BUCKET_NAME}.s3.{AWS_S3_REGION_NAME}.amazonaws.com'
+    AWS_S3_CUSTOM_DOMAIN = (
+        os.environ.get('AWS_S3_CUSTOM_DOMAIN')
+        or f'{AWS_STORAGE_BUCKET_NAME}.s3.{AWS_S3_REGION_NAME}.amazonaws.com'
+    )
     AWS_DEFAULT_ACL = None
     AWS_S3_FILE_OVERWRITE = False
 
@@ -231,3 +279,8 @@ WAPP_LANGUAGE = os.environ.get('WAPP_LANGUAGE', 'en_US')
 
 
 
+
+# Razorpay Payment Gateway (Module 5)
+RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '')
+RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '')
+RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '')

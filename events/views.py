@@ -1,6 +1,9 @@
 import io
 import json
+import os
+import uuid
 import zipfile
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db.models import Count, Sum, Q, OuterRef, Subquery, Value
 from django.db.models.functions import Coalesce
@@ -14,7 +17,12 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.pagination import PageNumberPagination
 from drf_spectacular.utils import extend_schema, OpenApiResponse, OpenApiParameter
 
-from .models import Event, EventPhoto, PhotoUploadSession, PhotoUploadChunk
+from dashboard.billing_service import (
+    check_can_create_event,
+    check_can_upload_photos,
+    check_feature_allowed,
+)
+from .models import Event, EventPhoto, PhotoUploadSession, PhotoUploadChunk, _event_organizer_and_slug
 from people.models import EventPerson
 from .image_utils import compress_image_bytes
 from .serializers import (
@@ -103,6 +111,10 @@ class EventListCreateAPIView(APIView):
         description="Create a new event under the authenticated studio tenant.",
     )
     def post(self, request):
+        allowed, reason = check_can_create_event(request.user.tenant)
+        if not allowed:
+            return Response({"detail": reason, "code": "QUOTA_EXCEEDED"}, status=status.HTTP_403_FORBIDDEN)
+
         serializer = EventCreateUpdateSerializer(data=request.data, context={"request": request})
         if serializer.is_valid():
             event = serializer.save()
@@ -218,6 +230,11 @@ class PhotoUploadAPIView(APIView):
                 {"error": "No photo files provided. Send photos in 'photos' field."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        incoming_bytes = sum(getattr(f, "size", 0) or 0 for f in files)
+        allowed, reason = check_can_upload_photos(request.user.tenant, incoming_bytes=incoming_bytes)
+        if not allowed:
+            return Response({"detail": reason, "error": reason, "code": "STORAGE_EXCEEDED"}, status=status.HTTP_403_FORBIDDEN)
 
         # Resolve compression_percentage (1-100) from request or event default
         raw_comp = request.data.get("compression_percentage")
@@ -364,6 +381,10 @@ class BulkApplyPresetAPIView(APIView):
 
         preset_name = (serializer.validated_data.get("preset_name") or "original").strip() or "original"
         preset_settings = serializer.validated_data.get("preset_settings") or {}
+        if preset_name != "original" or preset_settings:
+            allowed, reason = check_feature_allowed(request.user.tenant, "allow_presets")
+            if not allowed:
+                return Response({"detail": reason, "code": "FEATURE_LOCKED"}, status=status.HTTP_403_FORBIDDEN)
         photo_ids = serializer.validated_data.get("photo_ids")
         apply_default = serializer.validated_data.get("apply_as_event_default", True)
 
@@ -605,6 +626,12 @@ class GDriveImportStartAPIView(APIView):
         )
 
         event = get_object_or_404(Event, id=pk, tenant=request.user.tenant)
+        allowed_gd, reason_gd = check_feature_allowed(request.user.tenant, "allow_gdrive_import")
+        if not allowed_gd:
+            return Response({"detail": reason_gd, "code": "FEATURE_LOCKED"}, status=status.HTTP_403_FORBIDDEN)
+        allowed_up, reason_up = check_can_upload_photos(request.user.tenant, incoming_bytes=0)
+        if not allowed_up:
+            return Response({"detail": reason_up, "code": "STORAGE_EXCEEDED"}, status=status.HTTP_403_FORBIDDEN)
         url = (request.data.get("gdrive_url") or "").strip()
         if not url or not extract_gdrive_id(url):
             return Response(
@@ -690,6 +717,10 @@ class EventWatermarkAPIView(APIView):
                 event.watermark_enabled = raw_enabled
             else:
                 event.watermark_enabled = str(raw_enabled).lower() in ("true", "1", "on", "yes")
+            if event.watermark_enabled:
+                allowed_wm, reason_wm = check_feature_allowed(request.user.tenant, "allow_watermark")
+                if not allowed_wm:
+                    return Response({"detail": reason_wm, "code": "FEATURE_LOCKED"}, status=status.HTTP_403_FORBIDDEN)
 
         wm_type = (request.data.get("watermark_type") or "").strip()
         if wm_type in ("text", "image"):
@@ -794,5 +825,148 @@ class OrganizerAISearchAPIView(APIView):
                 {"detail": f"AI search failed: {e}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class PresignedPhotoUploadAPIView(APIView):
+    """
+    Generate AWS S3 presigned PUT URLs for direct browser -> S3 uploads.
+    Returns {direct_s3: false} when USE_S3=False so clients fall back to /upload/.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        event = get_object_or_404(Event, id=pk, tenant=request.user.tenant)
+        use_s3 = getattr(settings, "USE_S3", False) and getattr(settings, "AWS_STORAGE_BUCKET_NAME", None)
+        if not use_s3:
+            return Response({"direct_s3": False, "items": []}, status=status.HTTP_200_OK)
+
+        files = request.data.get("files") or []
+        if not isinstance(files, list) or len(files) == 0:
+            return Response({"error": "No files specified."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(files) > 100:
+            return Response({"error": "Maximum 100 files per presign batch."}, status=status.HTTP_400_BAD_REQUEST)
+
+        incoming_bytes = sum(int(f.get("file_size") or f.get("size") or 0) for f in files if isinstance(f, dict))
+        allowed_up, reason_up = check_can_upload_photos(request.user.tenant, incoming_bytes=incoming_bytes)
+        if not allowed_up:
+            return Response({"detail": reason_up, "error": reason_up, "code": "STORAGE_EXCEEDED"}, status=status.HTTP_403_FORBIDDEN)
+
+        import boto3
+        from botocore.config import Config
+
+        region = getattr(settings, "AWS_S3_REGION_NAME", "us-east-1")
+        bucket = settings.AWS_STORAGE_BUCKET_NAME
+        location = (getattr(settings, "AWS_LOCATION", "") or "").strip("/")
+        s3_client = boto3.client(
+            "s3",
+            aws_access_key_id=getattr(settings, "AWS_ACCESS_KEY_ID", None),
+            aws_secret_access_key=getattr(settings, "AWS_SECRET_ACCESS_KEY", None),
+            region_name=region,
+            config=Config(signature_version="s3v4"),
+        )
+
+        organizer, event_slug = _event_organizer_and_slug(event)
+        items = []
+        for idx, f in enumerate(files):
+            orig_name = os.path.basename(str(f.get("file_name") or f.get("filename") or f"photo_{idx}.jpg"))
+            content_type = str(f.get("content_type") or "image/jpeg")
+            unique_name = f"{uuid.uuid4().hex[:10]}_{orig_name}"
+            key = f"events/{organizer}/{event_slug}/{unique_name}"
+            thumb_key = f"thumbnails/{organizer}/{event_slug}/thumb_{unique_name}"
+            s3_key = f"{location}/{key}" if location else key
+            s3_thumb_key = f"{location}/{thumb_key}" if location else thumb_key
+
+            upload_url = s3_client.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": bucket, "Key": s3_key, "ContentType": content_type},
+                ExpiresIn=900,
+            )
+            thumb_upload_url = s3_client.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": bucket, "Key": s3_thumb_key, "ContentType": "image/jpeg"},
+                ExpiresIn=900,
+            )
+            items.append(
+                {
+                    "index": idx,
+                    "file_name": orig_name,
+                    "image_key": key,
+                    "thumb_key": thumb_key,
+                    "image_put_url": upload_url,
+                    "thumb_put_url": thumb_upload_url,
+                }
+            )
+        return Response({"direct_s3": True, "items": items}, status=status.HTTP_200_OK)
+
+
+class ConfirmPresignedUploadAPIView(APIView):
+    """
+    Confirm direct-to-S3 uploads, register EventPhoto rows, and enqueue AI processing.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        event = get_object_or_404(Event, id=pk, tenant=request.user.tenant)
+        items = request.data.get("items") or []
+        if not isinstance(items, list) or len(items) == 0:
+            return Response({"error": "No uploaded items provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        incoming_bytes = sum(int(it.get("file_size", 0) or 0) for it in items if isinstance(it, dict))
+        allowed_up, reason_up = check_can_upload_photos(request.user.tenant, incoming_bytes=incoming_bytes)
+        if not allowed_up:
+            return Response({"detail": reason_up, "error": reason_up, "code": "STORAGE_EXCEEDED"}, status=status.HTTP_403_FORBIDDEN)
+
+        organizer, event_slug = _event_organizer_and_slug(event)
+        expected_prefix = f"events/{organizer}/{event_slug}/"
+
+        comp = request.data.get("compression_percentage")
+        if comp is not None:
+            try:
+                comp_int = max(30, min(100, int(comp)))
+                if comp_int != event.compression_percentage:
+                    event.compression_percentage = comp_int
+                    event.save(update_fields=["compression_percentage"])
+            except (TypeError, ValueError):
+                pass
+
+        created = []
+        for it in items:
+            key = str(it.get("image_key") or it.get("key") or "").strip()
+            if not key or not key.startswith(expected_prefix) or ".." in key:
+                return Response(
+                    {"error": f"Invalid or unauthorized image_key: {key}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            photo = EventPhoto(
+                event=event,
+                file_name=str(it.get("file_name") or os.path.basename(key))[:255],
+                file_hash=str(it.get("file_hash") or uuid.uuid4().hex),
+                file_size=int(it.get("file_size") or 0),
+                width=it.get("width"),
+                height=it.get("height"),
+                preset_name=str(it.get("preset_name") or "original")[:100],
+                preset_settings=it.get("preset_settings") or {},
+            )
+            photo.image.name = key
+            thumb_key = str(it.get("thumb_key") or "").strip()
+            if thumb_key:
+                photo.thumbnail.name = thumb_key
+            photo.save()
+            created.append(photo)
+
+        if created:
+            try:
+                from people.tasks import process_event_faces_task
+                process_event_faces_task(event.id)
+            except Exception:
+                pass
+
+        return Response(
+            {
+                "uploaded_count": len(created),
+                "photos": EventPhotoSerializer(created, many=True, context={"request": request}).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 

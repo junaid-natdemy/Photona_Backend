@@ -313,5 +313,81 @@ class EventsAPITests(TestCase):
             self.assertEqual(search_res.data["matched_count"], 1)
             self.assertEqual(search_res.data["matches"][0]["similarity_score"], 0.87)
 
+    def test_presigned_s3_upload_and_confirm(self):
+        from unittest.mock import MagicMock, patch
+        from django.test import override_settings
+
+        event = Event.objects.create(tenant=self.tenant, name="S3 Direct Event")
+
+        # 1. Local dev (USE_S3=False) -> returns direct_s3: false cleanly
+        local_res = self.client.post(
+            f"/api/events/{event.id}/upload/presign/",
+            {"files": [{"filename": "a.jpg", "content_type": "image/jpeg", "file_size": 1024}]},
+            format="json",
+        )
+        self.assertEqual(local_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(local_res.data["direct_s3"])
+
+        # 2. Production S3 (USE_S3=True) -> returns presigned URLs and confirms records
+        mock_s3 = MagicMock()
+        mock_s3.generate_presigned_url.side_effect = [
+            "https://s3.example.com/put-main",
+            "https://s3.example.com/put-thumb",
+        ]
+        with override_settings(
+            USE_S3=True,
+            AWS_STORAGE_BUCKET_NAME="test-bucket",
+            AWS_S3_REGION_NAME="ap-south-1",
+            AWS_ACCESS_KEY_ID="AKIA_TEST",
+            AWS_SECRET_ACCESS_KEY="SECRET_TEST",
+        ), patch("boto3.client", return_value=mock_s3):
+            presign_res = self.client.post(
+                f"/api/events/{event.id}/upload/presign/",
+                {"files": [{"filename": "wedding.jpg", "content_type": "image/jpeg", "file_size": 500000}]},
+                format="json",
+            )
+            self.assertEqual(presign_res.status_code, status.HTTP_200_OK)
+            self.assertTrue(presign_res.data["direct_s3"])
+            item = presign_res.data["items"][0]
+            self.assertEqual(item["image_put_url"], "https://s3.example.com/put-main")
+            self.assertEqual(item["thumb_put_url"], "https://s3.example.com/put-thumb")
+
+        # 3. Cross-tenant / invalid key guard on confirm
+        bad_confirm = self.client.post(
+            f"/api/events/{event.id}/upload/confirm/",
+            {"items": [{"image_key": "events/other-studio/other/hack.jpg", "file_name": "hack.jpg"}]},
+            format="json",
+        )
+        self.assertEqual(bad_confirm.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Valid confirm creates EventPhoto without re-downloading from S3
+        ok_confirm = self.client.post(
+            f"/api/events/{event.id}/upload/confirm/",
+            {
+                "compression_percentage": 85,
+                "items": [
+                    {
+                        "image_key": item["image_key"],
+                        "thumb_key": item["thumb_key"],
+                        "file_name": "wedding.jpg",
+                        "file_size": 420000,
+                        "width": 4000,
+                        "height": 2667,
+                        "preset_name": "wedding_warm",
+                        "preset_settings": {"exposure": 5},
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(ok_confirm.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ok_confirm.data["uploaded_count"], 1)
+        photo = EventPhoto.objects.get(event=event, file_name="wedding.jpg")
+        self.assertEqual(photo.image.name, item["image_key"])
+        self.assertEqual(photo.thumbnail.name, item["thumb_key"])
+        self.assertEqual(photo.preset_name, "wedding_warm")
+        self.assertEqual(photo.processing_status, "pending")
+
+
 
 

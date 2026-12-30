@@ -1,8 +1,10 @@
 import io
 import sys
 import zipfile
+from django.db.models import F
 from django.shortcuts import get_object_or_404
 from django.http import HttpResponse, FileResponse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -10,10 +12,11 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from drf_spectacular.utils import extend_schema, OpenApiResponse, OpenApiParameter
 
+from dashboard.billing_service import check_feature_allowed
 from events.models import Event, EventPhoto
 from events.image_utils import apply_watermark_bytes
 from events.serializers import EventPhotoSerializer
-from .models import EventShareLink, GuestLead
+from .models import EventShareLink, GuestLead, PersonalGalleryLink
 from .serializers import (
     EventShareLinkSerializer,
     CreateShareLinkSerializer,
@@ -51,6 +54,10 @@ class EventShareLinkListCreateAPIView(APIView):
     )
     def post(self, request, event_id):
         event = get_object_or_404(Event, id=event_id, tenant=request.user.tenant)
+        if (request.data.get("pin_code") or "").strip():
+            allowed_pin, reason_pin = check_feature_allowed(request.user.tenant, "allow_pin_protection")
+            if not allowed_pin:
+                return Response({"detail": reason_pin, "code": "FEATURE_LOCKED"}, status=status.HTTP_403_FORBIDDEN)
         serializer = CreateShareLinkSerializer(data=request.data)
         if serializer.is_valid():
             link = serializer.save(event=event)
@@ -121,25 +128,98 @@ class PublicEventPortalAPIView(APIView):
         description="Public guest portal to view event information and accessible photos.",
     )
     def get(self, request, token):
-        link = get_object_or_404(EventShareLink, token=token, is_active=True)
-        if link.is_expired:
-            return Response(
-                {"error": "This guest link has expired. Please contact the studio."},
-                status=status.HTTP_404_NOT_FOUND,
+        link = EventShareLink.objects.filter(token=token, is_active=True).first()
+        personal_link = None
+        if link is None:
+            personal_link = get_object_or_404(
+                PersonalGalleryLink.objects.select_related(
+                    "event", "event__tenant", "share_link", "guest_lead"
+                ),
+                token=token,
+                is_active=True,
             )
-
-        # PIN protection check
-        pin_param = request.query_params.get("pin", "").strip()
-        if link.has_pin and pin_param != link.pin_code:
-            return Response(
-                {"error": "This event is PIN-protected. Please provide a valid 'pin' parameter.", "requires_pin": True},
-                status=status.HTTP_401_UNAUTHORIZED,
+            if not personal_link.is_accessible:
+                return Response(
+                    {"error": "This personal album link has expired. Please contact the studio."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            PersonalGalleryLink.objects.filter(id=personal_link.id).update(
+                view_count=F("view_count") + 1,
+                last_viewed_at=timezone.now(),
             )
+            event = personal_link.event
+        else:
+            if link.is_expired:
+                return Response(
+                    {"error": "This guest link has expired. Please contact the studio."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            # PIN protection check
+            pin_param = request.query_params.get("pin", "").strip()
+            if link.has_pin and pin_param != link.pin_code:
+                return Response(
+                    {"error": "This event is PIN-protected. Please provide a valid 'pin' parameter.", "requires_pin": True},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+            event = link.event
 
-        event = link.event
         cover_url = event.cover_url
         if cover_url and request:
             cover_url = request.build_absolute_uri(cover_url)
+
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = max(1, min(100, int(request.query_params.get("page_size", 40))))
+        except (TypeError, ValueError):
+            page_size = 40
+
+        if personal_link is not None:
+            base_qs = personal_link.photos.all().order_by("-uploaded_at", "-id")
+            total_count = base_qs.count()
+            start = (page - 1) * page_size
+            end = start + page_size
+            photos_data = EventPhotoSerializer(
+                base_qs[start:end], many=True, context={"request": request}
+            ).data
+            has_next = end < total_count
+            searcher_label = (
+                personal_link.searcher_name
+                or (personal_link.guest_lead.name if personal_link.guest_lead else "Guest")
+            )
+            event_info = {
+                "id": event.id,
+                "name": event.name,
+                "description": event.description,
+                "event_date": event.event_date,
+                "location": event.location,
+                "cover_url": cover_url,
+                "studio_name": event.tenant.name,
+                "total_photos": total_count,
+                "watermark_enabled": event.watermark_enabled,
+                "watermark_config": event.get_watermark_config(),
+            }
+            return Response(
+                {
+                    "event": event_info,
+                    "label": f"{searcher_label}'s Photos",
+                    "is_personal_album": True,
+                    "is_all_photos_accessible": True,
+                    "allow_upload": personal_link.share_link.allow_upload if personal_link.share_link else False,
+                    "allow_back_camera": personal_link.share_link.allow_back_camera if personal_link.share_link else False,
+                    "requires_pin": False,
+                    "photos": photos_data,
+                    "pagination": {
+                        "page": page,
+                        "page_size": page_size,
+                        "total": total_count,
+                        "has_next": has_next,
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
 
         event_info = {
             "id": event.id,
@@ -153,15 +233,6 @@ class PublicEventPortalAPIView(APIView):
             "watermark_enabled": event.watermark_enabled,
             "watermark_config": event.get_watermark_config(),
         }
-
-        try:
-            page = max(1, int(request.query_params.get("page", 1)))
-        except (TypeError, ValueError):
-            page = 1
-        try:
-            page_size = max(1, min(100, int(request.query_params.get("page_size", 40))))
-        except (TypeError, ValueError):
-            page_size = 40
 
         photos_data = []
         total_count = event.photos.count()
@@ -177,6 +248,7 @@ class PublicEventPortalAPIView(APIView):
             {
                 "event": event_info,
                 "label": link.label,
+                "is_personal_album": False,
                 "is_all_photos_accessible": link.is_all_photos_accessible,
                 "allow_upload": link.allow_upload,
                 "allow_back_camera": link.allow_back_camera,
@@ -307,20 +379,59 @@ class PublicSelfieSearchAPIView(APIView):
             else:
                 return Response({"error": f"Face search failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+        personal_link = None
+        if matched_photos:
+            match_scores = {
+                str(m["id"]): float(m.get("similarity_score", 0.0))
+                for m in matched_photos
+            }
+            personal_link = PersonalGalleryLink.objects.create(
+                event=event,
+                share_link=link,
+                guest_lead=created_lead,
+                searcher_name=guest_name or "Guest",
+                match_scores=match_scores,
+                expires_at=link.expires_at or event.expires_at,
+            )
+            personal_link.photos.add(*[m["id"] for m in matched_photos])
+
         whatsapp_simulated = None
         if created_lead is not None:
             created_lead.matched_count = len(matched_photos)
-            portal_url = (
-                request.data.get("portal_url")
-                or request.build_absolute_uri(f"/portal/{link.token}")
-            )
-            ok, wa_info = send_whatsapp_template_message(
-                created_lead.phone,
-                created_lead.name,
-                portal_url,
-            )
-            whatsapp_simulated = bool(isinstance(wa_info, dict) and wa_info.get("simulated"))
-            created_lead.whatsapp_sent = bool(ok and not whatsapp_simulated)
+            if personal_link is not None:
+                raw_origin = (request.data.get("portal_url") or "").strip()
+                if raw_origin and "/portal/" in raw_origin:
+                    base_origin = raw_origin.split("/portal/")[0].rstrip("/")
+                    personal_url = f"{base_origin}/portal/{personal_link.token}"
+                else:
+                    personal_url = request.build_absolute_uri(f"/portal/{personal_link.token}")
+            else:
+                personal_url = (
+                    request.data.get("portal_url")
+                    or request.build_absolute_uri(f"/portal/{link.token}")
+                )
+            from django.conf import settings
+            wa_allowed, _ = check_feature_allowed(event.tenant, "allow_whatsapp")
+            if not wa_allowed:
+                whatsapp_simulated = False
+                created_lead.whatsapp_sent = False
+            elif getattr(settings, "ENABLE_WHATSAPP_LINK_SEND", False) and getattr(settings, "USE_CELERY", False):
+                from events.tasks import send_whatsapp_template_task
+                send_whatsapp_template_task.delay(
+                    created_lead.phone,
+                    created_lead.name,
+                    personal_url,
+                )
+                whatsapp_simulated = False
+                created_lead.whatsapp_sent = True
+            else:
+                ok, wa_info = send_whatsapp_template_message(
+                    created_lead.phone,
+                    created_lead.name,
+                    personal_url,
+                )
+                whatsapp_simulated = bool(isinstance(wa_info, dict) and wa_info.get("simulated"))
+                created_lead.whatsapp_sent = bool(ok and not whatsapp_simulated)
             created_lead.save(update_fields=["matched_count", "whatsapp_sent"])
 
         return Response(
@@ -329,8 +440,79 @@ class PublicSelfieSearchAPIView(APIView):
                 "similarity_threshold": threshold,
                 "photos": matched_photos,
                 "lead_id": created_lead.id if created_lead else None,
+                "personal_token": str(personal_link.token) if personal_link else None,
                 "whatsapp_sent": created_lead.whatsapp_sent if created_lead else False,
                 "whatsapp_simulated": whatsapp_simulated,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PublicPersonalGalleryAPIView(APIView):
+    """
+    Public endpoint for a guest's PersonalGalleryLink (already unlocked, zero re-scan).
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, token):
+        personal_link = get_object_or_404(
+            PersonalGalleryLink.objects.select_related("event", "event__tenant", "share_link", "guest_lead"),
+            token=token,
+        )
+        if not personal_link.is_accessible:
+            return Response(
+                {
+                    "error": "This personal album link has expired or been deactivated.",
+                    "expired": True,
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        PersonalGalleryLink.objects.filter(id=personal_link.id).update(
+            view_count=F("view_count") + 1,
+            last_viewed_at=timezone.now(),
+        )
+
+        event = personal_link.event
+        cover_url = event.cover_url
+        if cover_url:
+            cover_url = request.build_absolute_uri(cover_url)
+
+        photos_qs = personal_link.photos.order_by("-uploaded_at")
+        photos = []
+        for p in photos_qs:
+            thumb = p.thumbnail_url
+            orig = p.image.url if p.image else None
+            photos.append(
+                {
+                    "id": p.id,
+                    "file_name": p.file_name or f"photo_{p.id}.jpg",
+                    "thumbnail_url": request.build_absolute_uri(thumb) if thumb else None,
+                    "original_url": request.build_absolute_uri(orig) if orig else None,
+                    "similarity_score": personal_link.match_scores.get(str(p.id), 0.0),
+                    "preset_name": p.preset_name,
+                    "preset_settings": p.preset_settings,
+                }
+            )
+
+        expires_at = personal_link.get_effective_expires_at()
+        return Response(
+            {
+                "token": str(personal_link.token),
+                "searcher_name": personal_link.searcher_name or (personal_link.guest_lead.name if personal_link.guest_lead else "Guest"),
+                "expires_at": expires_at.isoformat() if expires_at else None,
+                "total_photos": len(photos),
+                "event": {
+                    "id": event.id,
+                    "name": event.name,
+                    "slug": event.slug,
+                    "event_date": event.event_date.isoformat() if event.event_date else None,
+                    "location": event.location or "",
+                    "cover_url": cover_url,
+                    "tenant_name": event.tenant.name if event.tenant else "Photona Studio",
+                    "watermark": event.get_watermark_config(),
+                },
+                "photos": photos,
             },
             status=status.HTTP_200_OK,
         )

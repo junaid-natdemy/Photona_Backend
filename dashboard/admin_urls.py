@@ -1,0 +1,46 @@
+from django.urls import path
+from .admin_views import (
+    AdminTenantListCreateAPIView,
+    AdminTenantDetailAPIView,
+    AdminEventListAPIView,
+    AdminEventDetailAPIView,
+    AdminEventPhotosAPIView,
+    AdminPhotoListAPIView,
+    AdminPhotoBulkDeleteAPIView,
+    AdminPersonAlbumListAPIView,
+    AdminLeadListAPIView,
+    AdminLeadDetailAPIView,
+    AdminLeadExportCSVAPIView,
+    AdminLeadMatchedPhotosAPIView,
+    AdminStorageOverviewAPIView,
+    AdminPlanListCreateAPIView,
+    AdminPlanDetailAPIView,
+    AdminSubscriptionListAPIView,
+    AdminSubscriptionDetailAPIView,
+    AdminPaymentListCreateAPIView,
+    AdminPaymentRefundAPIView,
+)
+
+app_name = "admin_api"
+
+urlpatterns = [
+    path("tenants/", AdminTenantListCreateAPIView.as_view(), name="admin_tenants_list_create"),
+    path("tenants/<int:pk>/", AdminTenantDetailAPIView.as_view(), name="admin_tenant_detail"),
+    path("events/", AdminEventListAPIView.as_view(), name="admin_events_list"),
+    path("events/<int:pk>/", AdminEventDetailAPIView.as_view(), name="admin_event_detail"),
+    path("events/<int:pk>/photos/", AdminEventPhotosAPIView.as_view(), name="admin_event_photos"),
+    path("photos/", AdminPhotoListAPIView.as_view(), name="admin_photos_list"),
+    path("photos/albums/", AdminPersonAlbumListAPIView.as_view(), name="admin_photos_albums"),
+    path("photos/bulk-delete/", AdminPhotoBulkDeleteAPIView.as_view(), name="admin_photos_bulk_delete"),
+    path("leads/", AdminLeadListAPIView.as_view(), name="admin_leads_list"),
+    path("leads/export/", AdminLeadExportCSVAPIView.as_view(), name="admin_leads_export"),
+    path("leads/<int:pk>/", AdminLeadDetailAPIView.as_view(), name="admin_lead_detail"),
+    path("leads/<int:pk>/photos/", AdminLeadMatchedPhotosAPIView.as_view(), name="admin_lead_photos"),
+    path("storage/", AdminStorageOverviewAPIView.as_view(), name="admin_storage_overview"),
+    path("plans/", AdminPlanListCreateAPIView.as_view(), name="admin_plans_list_create"),
+    path("plans/<int:pk>/", AdminPlanDetailAPIView.as_view(), name="admin_plan_detail"),
+    path("subscriptions/", AdminSubscriptionListAPIView.as_view(), name="admin_subscriptions_list"),
+    path("subscriptions/<int:tenant_id>/", AdminSubscriptionDetailAPIView.as_view(), name="admin_subscription_detail"),
+    path("payments/", AdminPaymentListCreateAPIView.as_view(), name="admin_payments_list_create"),
+    path("payments/<int:pk>/refund/", AdminPaymentRefundAPIView.as_view(), name="admin_payment_refund"),
+]

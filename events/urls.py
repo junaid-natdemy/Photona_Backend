@@ -17,6 +17,8 @@ from .views import (
     GDriveImportCancelAPIView,
     EventWatermarkAPIView,
     OrganizerAISearchAPIView,
+    PresignedPhotoUploadAPIView,
+    ConfirmPresignedUploadAPIView,
 )
 
 app_name = "events"
@@ -29,6 +31,8 @@ urlpatterns = [
 
     # Photo Upload Pipeline
     path("<int:pk>/upload/", PhotoUploadAPIView.as_view(), name="photo_upload"),
+    path("<int:pk>/upload/presign/", PresignedPhotoUploadAPIView.as_view(), name="photo_upload_presign"),
+    path("<int:pk>/upload/confirm/", ConfirmPresignedUploadAPIView.as_view(), name="photo_upload_confirm"),
     path("<int:pk>/upload/chunk/", ChunkUploadAPIView.as_view(), name="upload_photo_chunk"),
     path("<int:pk>/upload/complete/", CompleteUploadAPIView.as_view(), name="upload_complete"),
 

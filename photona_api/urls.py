@@ -21,6 +21,7 @@ urlpatterns = [
     path("api/events/", include("events.urls")),
     path("api/events/", include("people.urls")),
     path("api/dashboard/", include("dashboard.urls")),
+    path("api/admin/", include("dashboard.admin_urls")),
     path("api/", include("guests.urls")),
 ]
 

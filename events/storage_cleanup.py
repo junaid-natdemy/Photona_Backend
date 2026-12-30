@@ -105,14 +105,21 @@ def _delete_keys_sync(keys: list[str]):
 
 def delete_storage_keys_async(keys: list[str]):
     """
-    Delete S3/disk keys in a background thread using 1,000-key S3 batches,
-    keeping web requests (<200ms) and AI workers 100% unblocked.
+    Delete S3/disk keys asynchronously using 1,000-key S3 batches
+    via Celery `fast` queue when USE_CELERY=True (or background thread locally).
     """
     if not keys:
         return
     if "test" in sys.argv:
         _delete_keys_sync(keys)
         return
+    if getattr(settings, "USE_CELERY", False):
+        try:
+            from events.tasks import delete_storage_keys_task
+            delete_storage_keys_task.delay(keys)
+            return
+        except Exception as exc:
+            logger.warning("Celery S3 delete dispatch failed, falling back to thread: %s", exc)
     t = threading.Thread(
         target=_delete_keys_sync,
         args=(keys,),
